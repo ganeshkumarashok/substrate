@@ -160,10 +160,14 @@ func (c *frameCache) put(frame int, data []byte) {
 // pendingFrame is one in-flight coalesced fetch, shared by every frame it
 // covers (see ReaderAt.ensureFrames): the goroutine that claims it fetches,
 // verifies and decodes every frame in the run and stores each in the cache;
-// everyone else just waits on done.
+// everyone else just waits on done. data holds the run's decoded frames (keyed
+// by frame index), written only by the claiming goroutine before it closes
+// done: every other reader of data happens after a receive on (or a close of)
+// done, so no lock is needed around it (the same reasoning as err).
 type pendingFrame struct {
 	done chan struct{}
 	err  error
+	data map[int][]byte
 }
 
 // ReaderAt is a verified, cached, random-access reader over a lazy-restore
@@ -263,10 +267,11 @@ func (r *ReaderAt) ReadAtContext(ctx context.Context, p []byte, off int64) (int,
 	exts := overlappingExtents(r.idx.Extents, off, end)
 	if len(exts) > 0 {
 		needed := neededFrames(r.idx.Frames, exts, off, end)
-		if err := r.ensureFrames(ctx, needed); err != nil {
+		got, err := r.ensureFrames(ctx, needed)
+		if err != nil {
 			return 0, err
 		}
-		if err := r.fill(p[:n], off, exts, end); err != nil {
+		if err := r.fill(p[:n], off, exts, end, got); err != nil {
 			return 0, err
 		}
 	}
@@ -328,8 +333,11 @@ func neededFrames(frames []Frame, exts []Extent, off, end int64) []int {
 }
 
 // fill copies the decoded bytes of exts within [off, end) into p (sized
-// end-off), assuming every frame they need is already in the cache.
-func (r *ReaderAt) fill(p []byte, off int64, exts []Extent, end int64) error {
+// end-off), using got — the frames ensureFrames just resolved for this exact
+// call, keyed by frame index. got is this call's own private map, never the
+// shared LRU (see ensureFrames): a concurrent put's eviction from the shared
+// cache cannot remove a frame from it mid-call.
+func (r *ReaderAt) fill(p []byte, off int64, exts []Extent, end int64, got map[int][]byte) error {
 	for _, e := range exts {
 		a, b := max(off, e.FileOff), min(end, e.end())
 		if a >= b {
@@ -339,9 +347,9 @@ func (r *ReaderAt) fill(p []byte, off int64, exts []Extent, end int64) error {
 		for pos := a; pos < b; {
 			fi := frameIndexAt(r.idx.Frames, streamPos)
 			fr := r.idx.Frames[fi]
-			data, ok := r.cache.get(fi)
+			data, ok := got[fi]
 			if !ok {
-				return fmt.Errorf("lazysnapshot: internal error: frame %d missing from cache after ensureFrames", fi)
+				return fmt.Errorf("lazysnapshot: internal error: frame %d missing from ensureFrames result", fi)
 			}
 			inFrame := streamPos - fr.StreamOff
 			take := min(b-pos, int64(fr.StreamLen)-inFrame)
@@ -357,26 +365,37 @@ func (r *ReaderAt) fill(p []byte, off int64, exts []Extent, end int64) error {
 // not already cached, coalescing adjacent uncached frames into one fetch of
 // at most ReaderOptions.MaxFetchBytes compressed bytes. Singleflight is per
 // frame: a frame already being fetched by another call is waited on, not
-// fetched twice.
-func (r *ReaderAt) ensureFrames(ctx context.Context, needed []int) error {
+// fetched twice. It returns every needed frame's decoded bytes in a map
+// private to this call (see fill): the shared LRU cache (r.cache) is written
+// through for future reuse, but this call never reads a frame back out of it,
+// because another ReadAt's cache.put can evict an entry — its own budget has
+// no notion of "still needed by an in-flight caller" — between the moment
+// this call verifies/decodes (or finds cached) a frame and the moment fill
+// would otherwise have read it back. Holding the reference here instead keeps
+// it alive for this call regardless of what the shared cache does to its own
+// copy.
+func (r *ReaderAt) ensureFrames(ctx context.Context, needed []int) (map[int][]byte, error) {
+	got := make(map[int][]byte, len(needed))
 	for i := 0; i < len(needed); {
 		fi := needed[i]
-		if r.cache.has(fi) {
+		if data, ok := r.cache.get(fi); ok {
 			r.cacheHits.Add(1)
+			got[fi] = data
 			i++
 			continue
 		}
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
-			return fmt.Errorf("lazysnapshot: reader closed")
+			return nil, fmt.Errorf("lazysnapshot: reader closed")
 		}
 		if p, ok := r.pending[fi]; ok {
 			r.mu.Unlock()
 			<-p.done
 			if p.err != nil {
-				return p.err
+				return nil, p.err
 			}
+			got[fi] = p.data[fi]
 			i++
 			continue
 		}
@@ -408,17 +427,21 @@ func (r *ReaderAt) ensureFrames(ctx context.Context, needed []int) error {
 		r.fetchRun(ctx, run, pf)
 
 		if pf.err != nil {
-			return pf.err
+			return nil, pf.err
+		}
+		for _, f := range run {
+			got[f] = pf.data[f]
 		}
 		i = j
 	}
-	return nil
+	return got, nil
 }
 
 // fetchRun fetches, verifies and decodes every frame in run as one range
-// request, stores each decoded frame in the cache, and reports the result on
-// pf. It always clears run from r.pending and closes pf.done before
-// returning.
+// request, records each decoded frame in pf.data (for whoever is waiting on
+// pf, including the goroutine that called this), stores each in the shared
+// cache for future reuse, and reports the result on pf. It always clears run
+// from r.pending and closes pf.done before returning.
 func (r *ReaderAt) fetchRun(ctx context.Context, run []int, pf *pendingFrame) {
 	defer func() {
 		r.mu.Lock()
@@ -438,6 +461,7 @@ func (r *ReaderAt) fetchRun(ctx context.Context, run []int, pf *pendingFrame) {
 		return
 	}
 
+	pf.data = make(map[int][]byte, len(run))
 	off := int64(0)
 	for _, fi := range run {
 		fr := r.idx.Frames[fi]
@@ -461,6 +485,7 @@ func (r *ReaderAt) fetchRun(ctx context.Context, run []int, pf *pendingFrame) {
 		}
 		r.framesDecoded.Add(1)
 		r.cache.put(fi, decoded)
+		pf.data[fi] = decoded
 	}
 }
 
