@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
-	"os"
+	"path/filepath"
 	"runtime"
 
 	"golang.org/x/sys/unix"
@@ -78,7 +78,7 @@ type goferServer struct {
 // registered with stateipc.NewAsyncFileServer. The caller owns calling
 // Destroy (via the urpc server's Stop, which calls it for us - see main.go).
 func newGoferServer(cfg *config, logger *log.Logger) (*goferServer, error) {
-	dirFD, err := unix.Open(cfg.RestoreDir, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	dirFD, err := openRestoreDir(cfg.RestoreDir)
 	if err != nil {
 		return nil, fmt.Errorf("opening restore dir %q: %w", cfg.RestoreDir, err)
 	}
@@ -92,6 +92,45 @@ func newGoferServer(cfg *config, logger *log.Logger) (*goferServer, error) {
 		cancel:       cancel,
 		stats:        newStatsRecorder(),
 	}, nil
+}
+
+// openRestoreDir opens restore_dir itself, applying the same symlink-
+// refusing discipline openLocal already applies to every file inside it
+// (S5, S7): a compromised worker pod sharing the node's storage can replace
+// a file *inside* restore_dir with a symlink (the threat openLocal's
+// RESOLVE_NO_SYMLINKS defends against - see its doc comment), but it can
+// just as easily replace restore_dir's own directory entry with a symlink
+// to another actor's data before the gofer ever starts. Without this check,
+// that symlink would be followed silently here, and every subsequent
+// RESOLVE_BENEATH open in openLocal would then be innocently sandboxed to
+// whatever the attacker's symlink points to instead of the real restore_dir.
+//
+// Only restore_dir's own leaf path component is constrained this way - not
+// every component of the path (e.g. via a path-wide RESOLVE_NO_SYMLINKS from
+// AT_FDCWD). restore_dir's parent directories are created by ateworker, not
+// by anything a compromised worker pod controls, so refusing symlinks there
+// too would risk breaking legitimate deployments where an ancestor directory
+// (e.g. /run on some distros) is itself a symlink, for no corresponding
+// security benefit.
+func openRestoreDir(path string) (int, error) {
+	parent := filepath.Dir(path)
+	base := filepath.Base(path)
+
+	parentFD, err := unix.Open(parent, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("opening parent directory %q: %w", parent, err)
+	}
+	defer unix.Close(parentFD)
+
+	how := unix.OpenHow{
+		Flags:   unix.O_DIRECTORY | unix.O_RDONLY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	}
+	fd, err := unix.Openat2(parentFD, base, &how)
+	if err != nil {
+		return -1, mapOpenErr(err)
+	}
+	return fd, nil
 }
 
 // canonicalCheckpointFile reports whether path is one of the three file
@@ -182,7 +221,9 @@ func (g *goferServer) openLocal(name string) (stateio.AsyncReader, error) {
 // urpc, which only preserves the error string - see controller.go) can
 // treat a genuinely missing pages_meta.img the same way the GCS-backed
 // upstream gofer's "not exist" case is treated (not a hard failure for that
-// one optional file).
+// one optional file). It is shared by every openat2 call site in this
+// package (openLocal, openRestoreDir, writeFileNoFollow), so its messages
+// deliberately don't name a specific path's role.
 func mapOpenErr(err error) error {
 	switch err {
 	case unix.ENOENT:
@@ -190,9 +231,9 @@ func mapOpenErr(err error) error {
 	case unix.ELOOP:
 		// RESOLVE_NO_SYMLINKS/RESOLVE_NO_MAGICLINKS rejected a symlink or
 		// magic link at or beneath the requested name.
-		return fmt.Errorf("%w (refusing to follow a symlink in restore dir)", fs.ErrPermission)
+		return fmt.Errorf("%w (refusing to follow a symlink or magic link)", fs.ErrPermission)
 	case unix.EXDEV:
-		return fmt.Errorf("%w (escapes restore dir)", fs.ErrPermission)
+		return fmt.Errorf("%w (escapes the directory it must stay beneath)", fs.ErrPermission)
 	default:
 		return err
 	}
@@ -281,7 +322,47 @@ func (g *goferServer) writeStats() {
 		g.logger.Printf("Destroy: marshaling stats: %v", err)
 		return
 	}
-	if err := os.WriteFile(g.cfg.StatsPath, b, 0o600); err != nil {
+	if err := writeFileNoFollow(g.cfg.StatsPath, b, 0o600); err != nil {
 		g.logger.Printf("Destroy: writing stats to %q: %v", g.cfg.StatsPath, err)
 	}
+}
+
+// writeFileNoFollow writes data to path with mode perm, refusing to follow a
+// symlink (or magic link) at path's final component, unlike os.WriteFile
+// (which happily follows a pre-existing symlink there). stats_path is an
+// actor-private path ateworker constructs (spec section 4:
+// "/run/ate-lazy/<uid>/stats.json"), but every other filesystem write this
+// unit makes - there are none other than this one, since OpenWrite always
+// errors (S5) - goes through openLocal's RESOLVE_NO_SYMLINKS discipline;
+// this closes the one place that didn't, for consistency with the rest of
+// this unit's stated filesystem hygiene bar.
+func writeFileNoFollow(path string, data []byte, perm uint32) error {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+
+	dirFD, err := unix.Open(dir, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("opening %q: %w", dir, err)
+	}
+	defer unix.Close(dirFD)
+
+	how := unix.OpenHow{
+		Flags:   unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC | unix.O_CLOEXEC,
+		Mode:    uint64(perm),
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	}
+	fd, err := unix.Openat2(dirFD, base, &how)
+	if err != nil {
+		return fmt.Errorf("opening %q: %w", path, mapOpenErr(err))
+	}
+	defer unix.Close(fd)
+
+	for len(data) > 0 {
+		n, err := unix.Write(fd, data)
+		if err != nil {
+			return fmt.Errorf("writing %q: %w", path, err)
+		}
+		data = data[n:]
+	}
+	return nil
 }

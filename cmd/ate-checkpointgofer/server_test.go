@@ -238,6 +238,65 @@ func TestOpenReadRefusesSymlinkInRestoreDir(t *testing.T) {
 	}
 }
 
+// TestNewGoferServerRefusesSymlinkedRestoreDir is a regression test for F3: a
+// restore_dir whose own directory entry has been replaced with a symlink
+// (e.g. by a compromised worker pod sharing the node's /var/lib/ate) must be
+// refused outright, exactly like a symlink for one of the files *inside*
+// restore_dir already is (TestOpenReadRefusesSymlinkInRestoreDir above).
+// Before the fix, newGoferServer opened cfg.RestoreDir with a plain
+// unix.Open with no symlink protection, so it silently followed the symlink
+// and every subsequent RESOLVE_BENEATH open in openLocal ended up sandboxed
+// to the symlink's target instead of the real restore_dir.
+func TestNewGoferServerRefusesSymlinkedRestoreDir(t *testing.T) {
+	realDir := t.TempDir()
+	writeRestoreFile(t, realDir, checkpointfiles.StateFileName, []byte("someone else's checkpoint.img"))
+
+	parent := t.TempDir()
+	restoreDir := filepath.Join(parent, "restore")
+	if err := os.Symlink(realDir, restoreDir); err != nil {
+		t.Fatalf("creating symlink: %v", err)
+	}
+
+	srv, err := newGoferServer(passthroughConfig(restoreDir), testLogger(t))
+	if err == nil {
+		srv.Destroy()
+		t.Fatal("newGoferServer succeeded with a symlinked restore_dir, want refusal")
+	}
+	if !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("error = %v, want it to mention the symlink refusal", err)
+	}
+}
+
+// TestNewGoferServerAllowsRestoreDirUnderSymlinkedAncestor confirms the F3
+// fix is scoped to restore_dir's own leaf path component: an *ancestor*
+// directory being a symlink (as happens for e.g. /run on some distros, or
+// simply because a test puts restore_dir under t.TempDir(), which on macOS
+// resolves through /var -> private/var) must not be refused, since
+// restore_dir's parent directories are created by ateworker, not by
+// anything a compromised worker pod controls.
+func TestNewGoferServerAllowsRestoreDirUnderSymlinkedAncestor(t *testing.T) {
+	realParent := t.TempDir()
+	restoreDir := filepath.Join(realParent, "restore")
+	if err := os.Mkdir(restoreDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeRestoreFile(t, restoreDir, checkpointfiles.StateFileName, []byte("checkpoint"))
+
+	linkedParent := filepath.Join(t.TempDir(), "ancestor-symlink")
+	if err := os.Symlink(realParent, linkedParent); err != nil {
+		t.Fatalf("creating symlink: %v", err)
+	}
+
+	srv, err := newGoferServer(passthroughConfig(filepath.Join(linkedParent, "restore")), testLogger(t))
+	if err != nil {
+		t.Fatalf("newGoferServer: %v", err)
+	}
+	defer srv.Destroy()
+	if _, err := srv.OpenRead(checkpointfiles.StateFileName); err != nil {
+		t.Errorf("OpenRead through a symlinked ancestor directory (not restore_dir itself) failed: %v", err)
+	}
+}
+
 func TestOpenReadRefusesNonRegularFile(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, checkpointfiles.PagesMetadataFileName), 0o700); err != nil {
@@ -380,5 +439,64 @@ func TestDestroyWritesStats(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("stats file mode = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+// TestWriteStatsRefusesSymlinkedStatsPath is a regression test for F5:
+// before the fix, writeStats wrote through os.WriteFile, which happily
+// follows a pre-existing symlink at stats_path. This asserts that a
+// symlinked stats_path is refused (the write errors, logged by Destroy) and,
+// critically, that the symlink's target is never written to.
+func TestWriteStatsRefusesSymlinkedStatsPath(t *testing.T) {
+	dir := t.TempDir()
+	writeRestoreFile(t, dir, checkpointfiles.StateFileName, []byte("x"))
+
+	outsideDir := t.TempDir()
+	target := filepath.Join(outsideDir, "someone-elses-file")
+	const sentinel = "do not overwrite me"
+	if err := os.WriteFile(target, []byte(sentinel), 0o600); err != nil {
+		t.Fatalf("writing symlink target: %v", err)
+	}
+	statsPath := filepath.Join(dir, "stats.json")
+	if err := os.Symlink(target, statsPath); err != nil {
+		t.Fatalf("creating symlink: %v", err)
+	}
+
+	cfg := passthroughConfig(dir)
+	cfg.StatsPath = statsPath
+	srv, err := newGoferServer(cfg, testLogger(t))
+	if err != nil {
+		t.Fatalf("newGoferServer: %v", err)
+	}
+	srv.Destroy() // writeStats runs here; must not follow the symlink.
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("reading symlink target: %v", err)
+	}
+	if string(got) != sentinel {
+		t.Errorf("symlink target was modified: got %q, want unchanged %q", got, sentinel)
+	}
+}
+
+// TestWriteFileNoFollowOverwritesExistingRegularFile confirms the F5 fix
+// still allows the normal case (stats_path already exists as a plain file
+// from a previous write, and must be overwritten - the same path
+// TestDestroyWritesStats exercises via a single Destroy, but explicitly
+// across two writes here).
+func TestWriteFileNoFollowOverwritesExistingRegularFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.json")
+	if err := writeFileNoFollow(path, []byte("first"), 0o600); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if err := writeFileNoFollow(path, []byte("second, shorter overwrite"), 0o600); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading: %v", err)
+	}
+	if string(got) != "second, shorter overwrite" {
+		t.Errorf("content = %q, want the second write's content (and nothing left over from the first)", got)
 	}
 }
