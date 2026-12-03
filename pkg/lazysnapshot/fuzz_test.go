@@ -194,7 +194,7 @@ func decodeForFuzz(idx *Index, object []byte, off int64, dst []byte) (int, error
 		}
 		streamPos := e.StreamOff + (a - e.FileOff)
 		for pos := a; pos < b; {
-			fi := frameIndexAt(idx.Frames, streamPos)
+			fi := frameIndexAtLinear(idx.Frames, streamPos)
 			fr := idx.Frames[fi]
 			compStart := idx.StreamStart + fr.CompOff
 			if compStart+int64(fr.CompLen) > int64(len(object)) {
@@ -219,6 +219,22 @@ func decodeForFuzz(idx *Index, object []byte, off int64, dst []byte) (int, error
 		}
 	}
 	return n, nil
+}
+
+// frameIndexAtLinear is decodeForFuzz's own frame lookup: a plain linear scan
+// for the same frame frameIndexAt (reader.go) finds by binary search, so the
+// fuzz oracle does not share the one piece of lookup logic most likely to
+// have an off-by-one with the production code it is meant to be checking. Any
+// streamOff decodeForFuzz calls this with is inside [0, StreamSize) (every
+// caller derives it from a verified extent), so, like frameIndexAt, it always
+// finds a frame and never returns len(frames).
+func frameIndexAtLinear(frames []Frame, streamOff int64) int {
+	for i, f := range frames {
+		if f.StreamOff+int64(f.StreamLen) > streamOff {
+			return i
+		}
+	}
+	return len(frames)
 }
 
 var errOutOfRange = errFuzzOutOfRange{}
