@@ -1,0 +1,330 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package objectstoreplugin
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+// newTestTable returns a sessionTable with a controllable clock and small
+// limits, for deterministic tests that do not sleep.
+func newTestTable(now *time.Time) *sessionTable {
+	return &sessionTable{
+		byID:        map[string]*session{},
+		now:         func() time.Time { return *now },
+		idleTimeout: time.Minute,
+		deleteGrace: 30 * time.Second,
+		byteBudget:  1024,
+		concurrency: 2,
+		maxSessions: 2,
+		maxInFlight: 3,
+	}
+}
+
+func openTestSession(t *testing.T, tbl *sessionTable, objects map[string]string) (id string, capability []byte) {
+	t.Helper()
+	id, capability, err := tbl.openSession("bucket", objects, &transfer{}, 15*time.Minute, "team-a", "actors/uid1", "snap1")
+	if err != nil {
+		t.Fatalf("openSession: %v", err)
+	}
+	return id, capability
+}
+
+func TestAcquireReadUnknownSession(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now)
+	if _, _, err := tbl.acquireRead("nope", []byte("whatever"), "a.zstd", 1); !errors.Is(err, errSessionNotFound) {
+		t.Errorf("acquireRead(unknown session) = %v, want errSessionNotFound", err)
+	}
+}
+
+func TestAcquireReadCapabilityMismatch(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now)
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k/a.zstd"})
+	if _, _, err := tbl.acquireRead(id, []byte("wrong capability"), "a.zstd", 1); !errors.Is(err, errSessionNotFound) {
+		t.Errorf("acquireRead(wrong capability) = %v, want errSessionNotFound (same as unknown session)", err)
+	}
+	// The session must still be usable with the right capability: a wrong
+	// guess must not have torn it down.
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+		t.Errorf("acquireRead after a wrong guess = %v, want success with the real capability", err)
+	} else {
+		release()
+	}
+}
+
+func TestAcquireReadObjectNotInSession(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now)
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k/a.zstd"})
+	if _, _, err := tbl.acquireRead(id, capability, "b.zstd", 1); !errors.Is(err, errSessionNotFound) {
+		t.Errorf("acquireRead(object outside session) = %v, want errSessionNotFound", err)
+	}
+}
+
+func TestAcquireReadExpiry(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now)
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k/a.zstd"})
+
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+		t.Fatalf("acquireRead before expiry: %v", err)
+	} else {
+		release()
+	}
+
+	now = now.Add(16 * time.Minute) // past the 15-minute TTL
+	if _, _, err := tbl.acquireRead(id, capability, "a.zstd", 1); !errors.Is(err, errSessionNotFound) {
+		t.Errorf("acquireRead(expired session) = %v, want errSessionNotFound", err)
+	}
+	tbl.mu.Lock()
+	_, stillThere := tbl.byID[id]
+	tbl.mu.Unlock()
+	if stillThere {
+		t.Error("an expired session must be removed by the acquireRead that discovers it")
+	}
+}
+
+func TestAcquireReadIdleClose(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // idleTimeout: 1 minute
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k/a.zstd"})
+
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+		t.Fatalf("acquireRead at open: %v", err)
+	} else {
+		release()
+	}
+
+	now = now.Add(2 * time.Minute) // past the idle timeout, well short of the TTL
+	if _, _, err := tbl.acquireRead(id, capability, "a.zstd", 1); !errors.Is(err, errSessionNotFound) {
+		t.Errorf("acquireRead(idled-out session) = %v, want errSessionNotFound", err)
+	}
+}
+
+func TestAcquireReadRefreshesIdleDeadline(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now)
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k/a.zstd"})
+
+	// A read every 50s, under the 1-minute idle timeout, must keep the
+	// session alive past where it would have idled out without reads.
+	for i := 0; i < 3; i++ {
+		now = now.Add(50 * time.Second)
+		if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+			t.Fatalf("acquireRead #%d = %v, want success (idle deadline should have been refreshed)", i, err)
+		} else {
+			release()
+		}
+	}
+}
+
+func TestAcquireReadBudgetExhaustion(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // byteBudget: 1024
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k/a.zstd"})
+
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1000); err != nil {
+		t.Fatalf("acquireRead(1000 of 1024) = %v", err)
+	} else {
+		release()
+	}
+	if _, _, err := tbl.acquireRead(id, capability, "a.zstd", 100); !errors.Is(err, errSessionBudget) {
+		t.Errorf("acquireRead(100 more, over budget) = %v, want errSessionBudget", err)
+	}
+	// Exactly the remaining budget must still work.
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 24); err != nil {
+		t.Errorf("acquireRead(exactly the remaining budget) = %v, want success", err)
+	} else {
+		release()
+	}
+}
+
+func TestAcquireReadConcurrencyCapPerSession(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // concurrency: 2, maxInFlight: 3
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k/a.zstd"})
+
+	_, release1, err := tbl.acquireRead(id, capability, "a.zstd", 1)
+	if err != nil {
+		t.Fatalf("acquireRead #1: %v", err)
+	}
+	_, release2, err := tbl.acquireRead(id, capability, "a.zstd", 1)
+	if err != nil {
+		t.Fatalf("acquireRead #2: %v", err)
+	}
+	if _, _, err := tbl.acquireRead(id, capability, "a.zstd", 1); !errors.Is(err, errSessionOverload) {
+		t.Errorf("acquireRead #3 (over the session's concurrency cap of 2) = %v, want errSessionOverload", err)
+	}
+	release1()
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+		t.Errorf("acquireRead after a release = %v, want success", err)
+	} else {
+		release()
+	}
+	release2()
+}
+
+func TestAcquireReadConcurrencyCapGlobal(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // maxInFlight: 3, maxSessions: 2, per-session concurrency: 2
+	id1, cap1 := openTestSession(t, tbl, map[string]string{"a.zstd": "k1/a.zstd"})
+	id2, cap2 := openTestSession(t, tbl, map[string]string{"a.zstd": "k2/a.zstd"})
+
+	_, r1, err := tbl.acquireRead(id1, cap1, "a.zstd", 1)
+	if err != nil {
+		t.Fatalf("acquireRead id1 #1: %v", err)
+	}
+	_, r2, err := tbl.acquireRead(id1, cap1, "a.zstd", 1)
+	if err != nil {
+		t.Fatalf("acquireRead id1 #2: %v", err)
+	}
+	_, r3, err := tbl.acquireRead(id2, cap2, "a.zstd", 1)
+	if err != nil {
+		t.Fatalf("acquireRead id2 #1: %v", err)
+	}
+	// Global in-flight is now 3 of 3; id2 still has a per-session slot free
+	// (1 of 2), so this must be refused by the global cap, not the session's.
+	if _, _, err := tbl.acquireRead(id2, cap2, "a.zstd", 1); !errors.Is(err, errSessionOverload) {
+		t.Errorf("acquireRead over the global in-flight cap = %v, want errSessionOverload", err)
+	}
+	r1()
+	r2()
+	r3()
+}
+
+func TestOpenSessionGlobalCap(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // maxSessions: 2
+	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n"); err != nil {
+		t.Fatalf("openSession #1: %v", err)
+	}
+	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n"); err != nil {
+		t.Fatalf("openSession #2: %v", err)
+	}
+	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n"); !errors.Is(err, errTooManySessions) {
+		t.Errorf("openSession #3 (over maxSessions=2) = %v, want errTooManySessions", err)
+	}
+}
+
+func TestOpenSessionReapsExpiredSessionsForRoom(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // maxSessions: 2
+	id1, _ := openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
+	_, _ = openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
+
+	now = now.Add(20 * time.Minute) // past id1's and id2's TTL (15 min)
+	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n"); err != nil {
+		t.Fatalf("openSession after both earlier sessions expired = %v, want the reap to make room", err)
+	}
+	tbl.mu.Lock()
+	_, stillThere := tbl.byID[id1]
+	tbl.mu.Unlock()
+	if stillThere {
+		t.Error("openSession's reap should have dropped the expired first session")
+	}
+}
+
+func TestCloseByIDIsIdempotentAndNeedsNoCapability(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now)
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
+	tbl.closeByID(id)
+
+	// Spec 3.2: "idle timeout 60 s after DELETE" -- a read within the grace
+	// period must still succeed, not be refused outright.
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+		t.Errorf("acquireRead within the post-close grace period = %v, want success", err)
+	} else {
+		release()
+	}
+
+	now = now.Add(tbl.deleteGrace + time.Second)
+	if _, _, err := tbl.acquireRead(id, capability, "a.zstd", 1); !errors.Is(err, errSessionNotFound) {
+		t.Errorf("acquireRead after the post-close grace period = %v, want errSessionNotFound", err)
+	}
+
+	tbl.closeByID(id)          // already gone
+	tbl.closeByID("never-was") // never existed
+}
+
+func TestCloseWithCapabilityRequiresAMatch(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now)
+	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
+
+	if tbl.closeWithCapability(id, []byte("wrong")) {
+		t.Error("closeWithCapability(wrong capability) = true, want false")
+	}
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+		t.Errorf("session closed by a wrong capability attempt: acquireRead = %v", err)
+	} else {
+		release()
+		tbl.closeByID(id)
+	}
+
+	id2, capability2 := openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
+	if !tbl.closeWithCapability(id2, capability2) {
+		t.Error("closeWithCapability(right capability) = false, want true")
+	}
+	if tbl.closeWithCapability(id2, capability2) {
+		t.Error("closeWithCapability on an already-closed session = true, want false (uniform refusal)")
+	}
+	// The session is still inside its grace period: a read must still
+	// succeed, even though a second close was refused.
+	if _, release, err := tbl.acquireRead(id2, capability2, "a.zstd", 1); err != nil {
+		t.Errorf("acquireRead within the post-close grace period = %v, want success", err)
+	} else {
+		release()
+	}
+}
+
+// TestCloseDoesNotExtendAnAlreadyShorterIdleDeadline covers closeLocked's
+// "never lengthens" property directly: closing a session that was already
+// due to idle out sooner than a fresh grace window must leave its deadline
+// alone, or a trailing read racing DELETE would keep pushing idleDeadline
+// back out to the full grace window and DELETE would never actually take
+// effect.
+func TestCloseDoesNotExtendAnAlreadyShorterIdleDeadline(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // idleTimeout: 1 minute, deleteGrace: 30s
+	opened := now
+	id, _ := openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
+	wantDeadline := opened.Add(tbl.idleTimeout)
+
+	// Close only 10s before the session would have idled out on its own: the
+	// normal idle deadline is already sooner than a fresh 30s grace window.
+	now = opened.Add(tbl.idleTimeout - 10*time.Second)
+	tbl.closeByID(id)
+
+	tbl.mu.Lock()
+	got := tbl.byID[id].idleDeadline
+	tbl.mu.Unlock()
+	if !got.Equal(wantDeadline) {
+		t.Errorf("idleDeadline after closeByID = %v, want the original %v (unextended by the grace window)", got, wantDeadline)
+	}
+}
+
+func TestValidCapabilityConstantTimeShapes(t *testing.T) {
+	hash := [32]byte{1, 2, 3}
+	for _, presented := range [][]byte{nil, {}, []byte("short"), make([]byte, 1000)} {
+		if validCapability(hash, presented) {
+			t.Errorf("validCapability matched an arbitrary presented value of length %d", len(presented))
+		}
+	}
+}

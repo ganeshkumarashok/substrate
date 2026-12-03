@@ -46,6 +46,21 @@ service NodeProvider {
   // ControlProvider.CleanupSnapshot. A plugin that authorizes per actor returns
   // PERMISSION_DENIED if actor_jwt does not grant write access to snapshot_uri.
   rpc UploadSnapshot(UploadSnapshotRequest) returns (UploadSnapshotResponse) {}
+
+  // OpenReadSession authorizes a lazy restore's random-access reads of a
+  // snapshot's data objects and returns a time-limited, read-only capability
+  // for them, good for later ranged reads on the plugin's read server rather
+  // than this socket. Authorization is exactly FetchSnapshot's: actor_jwt must
+  // be a worker-for-actor token for an actor still on this node, with read
+  // access to snapshot_uri. A plugin that does not support lazy restore
+  // returns UNIMPLEMENTED, and the caller falls back to a normal
+  // FetchSnapshot.
+  rpc OpenReadSession(OpenReadSessionRequest) returns (OpenReadSessionResponse) {}
+
+  // CloseReadSession ends a read session before its TTL, releasing its
+  // capability and resources. Closing an unknown or already-closed session
+  // succeeds.
+  rpc CloseReadSession(CloseReadSessionRequest) returns (CloseReadSessionResponse) {}
 }
 
 // FetchSnapshotRequest asks the plugin to download snapshot files.
@@ -91,9 +106,79 @@ message UploadSnapshotRequest {
 
   // Base names of the files to upload. Required.
   repeated string files = 4;
+
+  // Base names, a subset of files, to also build a random-access index for:
+  // the plugin writes <file>.zidx next to <file>.zstd, reporting its content
+  // SHA-256 in UploadSnapshotResponse.index_sha256. Used for lazy restore's
+  // pages.img. A plugin that does not support indexing ignores this field;
+  // the caller then has no index and restores that file in full.
+  repeated string index_files = 5;
 }
 
-message UploadSnapshotResponse {}
+message UploadSnapshotResponse {
+  // SHA-256 of the <file>.zidx object written for each name in
+  // UploadSnapshotRequest.index_files that this plugin supports, keyed by
+  // that base name. A caller stores it in the snapshot's manifest: it is the
+  // only way a reader can trust an index it later fetches from shared
+  // storage.
+  map<string, bytes> index_sha256 = 1;
+}
+
+// OpenReadSessionRequest asks the plugin to authorize random-access reads of a
+// snapshot's data objects and return a capability for them.
+message OpenReadSessionRequest {
+  // The snapshot to read, e.g. gs://<bucket>/<prefix>.
+  string snapshot_uri = 1;
+
+  // Object names the session may read, e.g. "pages.img.zstd" and
+  // "pages.img.zidx". Each must end in ".zstd" or ".zidx" and be a plain file
+  // name in the checkpoint directory or its "fs" or "rootfs" subdirectory, as
+  // FetchSnapshot requires of files. A read naming any other object is
+  // refused. Required.
+  repeated string objects = 2;
+
+  // The JWT of the actor that owns the snapshot, checked exactly as
+  // FetchSnapshot checks it: a worker-for-actor token minted for the node
+  // hosting the actor, with read access to snapshot_uri. A plugin without
+  // per-actor authorization ignores it.
+  string actor_jwt = 3 [ debug_redact = true ];
+
+  // How long the session may stay open, from a default of 15 minutes up to a
+  // maximum of 30; zero takes the default, and a value past the maximum is
+  // clamped to it. The session also closes earlier, on CloseReadSession, on
+  // its own idle timeout, or at restore failure.
+  int64 ttl_seconds = 4;
+}
+
+// OpenReadSessionResponse carries a read session's capability and how to
+// reach the plugin's read server.
+message OpenReadSessionResponse {
+  // Identifies the session on the read server. Not secret by itself: every
+  // read also carries capability, below.
+  string session_id = 1;
+
+  // A single-use, 256-bit secret the holder presents on every read and on
+  // CloseReadSession, as a bearer credential over the pinned TLS channel
+  // below. The plugin never logs it, never writes it to disk and stores only
+  // its SHA-256, so this is the only time it is readable.
+  bytes capability = 2 [ debug_redact = true ];
+
+  // Unix socket of the plugin's read server, under the directory atelet and
+  // worker pods share, e.g. /var/lib/ate/objectstore-read/read.sock.
+  string socket_path = 3;
+
+  // SHA-256 of the read server's current TLS leaf certificate (DER), which
+  // changes every plugin restart. The reader pins it instead of validating a
+  // chain, since the certificate is self-signed and ephemeral.
+  bytes server_cert_sha256 = 4;
+}
+
+// CloseReadSessionRequest names the session to close.
+message CloseReadSessionRequest {
+  string session_id = 1;
+}
+
+message CloseReadSessionResponse {}
 
 // ControlProvider is the plugin API an object storage platform
 // implements for the control plane. ate-api-server calls it to manage whole

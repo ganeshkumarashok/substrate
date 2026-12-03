@@ -33,8 +33,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	NodeProvider_FetchSnapshot_FullMethodName  = "/substrate.objectstore.v1.NodeProvider/FetchSnapshot"
-	NodeProvider_UploadSnapshot_FullMethodName = "/substrate.objectstore.v1.NodeProvider/UploadSnapshot"
+	NodeProvider_FetchSnapshot_FullMethodName    = "/substrate.objectstore.v1.NodeProvider/FetchSnapshot"
+	NodeProvider_UploadSnapshot_FullMethodName   = "/substrate.objectstore.v1.NodeProvider/UploadSnapshot"
+	NodeProvider_OpenReadSession_FullMethodName  = "/substrate.objectstore.v1.NodeProvider/OpenReadSession"
+	NodeProvider_CloseReadSession_FullMethodName = "/substrate.objectstore.v1.NodeProvider/CloseReadSession"
 )
 
 // NodeProviderClient is the client API for NodeProvider service.
@@ -68,6 +70,19 @@ type NodeProviderClient interface {
 	// ControlProvider.CleanupSnapshot. A plugin that authorizes per actor returns
 	// PERMISSION_DENIED if actor_jwt does not grant write access to snapshot_uri.
 	UploadSnapshot(ctx context.Context, in *UploadSnapshotRequest, opts ...grpc.CallOption) (*UploadSnapshotResponse, error)
+	// OpenReadSession authorizes a lazy restore's random-access reads of a
+	// snapshot's data objects and returns a time-limited, read-only capability
+	// for them, good for later ranged reads on the plugin's read server rather
+	// than this socket. Authorization is exactly FetchSnapshot's: actor_jwt must
+	// be a worker-for-actor token for an actor still on this node, with read
+	// access to snapshot_uri. A plugin that does not support lazy restore
+	// returns UNIMPLEMENTED, and the caller falls back to a normal
+	// FetchSnapshot.
+	OpenReadSession(ctx context.Context, in *OpenReadSessionRequest, opts ...grpc.CallOption) (*OpenReadSessionResponse, error)
+	// CloseReadSession ends a read session before its TTL, releasing its
+	// capability and resources. Closing an unknown or already-closed session
+	// succeeds.
+	CloseReadSession(ctx context.Context, in *CloseReadSessionRequest, opts ...grpc.CallOption) (*CloseReadSessionResponse, error)
 }
 
 type nodeProviderClient struct {
@@ -92,6 +107,26 @@ func (c *nodeProviderClient) UploadSnapshot(ctx context.Context, in *UploadSnaps
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(UploadSnapshotResponse)
 	err := c.cc.Invoke(ctx, NodeProvider_UploadSnapshot_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *nodeProviderClient) OpenReadSession(ctx context.Context, in *OpenReadSessionRequest, opts ...grpc.CallOption) (*OpenReadSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OpenReadSessionResponse)
+	err := c.cc.Invoke(ctx, NodeProvider_OpenReadSession_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *nodeProviderClient) CloseReadSession(ctx context.Context, in *CloseReadSessionRequest, opts ...grpc.CallOption) (*CloseReadSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CloseReadSessionResponse)
+	err := c.cc.Invoke(ctx, NodeProvider_CloseReadSession_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +164,19 @@ type NodeProviderServer interface {
 	// ControlProvider.CleanupSnapshot. A plugin that authorizes per actor returns
 	// PERMISSION_DENIED if actor_jwt does not grant write access to snapshot_uri.
 	UploadSnapshot(context.Context, *UploadSnapshotRequest) (*UploadSnapshotResponse, error)
+	// OpenReadSession authorizes a lazy restore's random-access reads of a
+	// snapshot's data objects and returns a time-limited, read-only capability
+	// for them, good for later ranged reads on the plugin's read server rather
+	// than this socket. Authorization is exactly FetchSnapshot's: actor_jwt must
+	// be a worker-for-actor token for an actor still on this node, with read
+	// access to snapshot_uri. A plugin that does not support lazy restore
+	// returns UNIMPLEMENTED, and the caller falls back to a normal
+	// FetchSnapshot.
+	OpenReadSession(context.Context, *OpenReadSessionRequest) (*OpenReadSessionResponse, error)
+	// CloseReadSession ends a read session before its TTL, releasing its
+	// capability and resources. Closing an unknown or already-closed session
+	// succeeds.
+	CloseReadSession(context.Context, *CloseReadSessionRequest) (*CloseReadSessionResponse, error)
 	mustEmbedUnimplementedNodeProviderServer()
 }
 
@@ -144,6 +192,12 @@ func (UnimplementedNodeProviderServer) FetchSnapshot(context.Context, *FetchSnap
 }
 func (UnimplementedNodeProviderServer) UploadSnapshot(context.Context, *UploadSnapshotRequest) (*UploadSnapshotResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UploadSnapshot not implemented")
+}
+func (UnimplementedNodeProviderServer) OpenReadSession(context.Context, *OpenReadSessionRequest) (*OpenReadSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method OpenReadSession not implemented")
+}
+func (UnimplementedNodeProviderServer) CloseReadSession(context.Context, *CloseReadSessionRequest) (*CloseReadSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CloseReadSession not implemented")
 }
 func (UnimplementedNodeProviderServer) mustEmbedUnimplementedNodeProviderServer() {}
 func (UnimplementedNodeProviderServer) testEmbeddedByValue()                      {}
@@ -202,6 +256,42 @@ func _NodeProvider_UploadSnapshot_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _NodeProvider_OpenReadSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(OpenReadSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeProviderServer).OpenReadSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeProvider_OpenReadSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeProviderServer).OpenReadSession(ctx, req.(*OpenReadSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _NodeProvider_CloseReadSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CloseReadSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeProviderServer).CloseReadSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeProvider_CloseReadSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeProviderServer).CloseReadSession(ctx, req.(*CloseReadSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // NodeProvider_ServiceDesc is the grpc.ServiceDesc for NodeProvider service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -216,6 +306,14 @@ var NodeProvider_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UploadSnapshot",
 			Handler:    _NodeProvider_UploadSnapshot_Handler,
+		},
+		{
+			MethodName: "OpenReadSession",
+			Handler:    _NodeProvider_OpenReadSession_Handler,
+		},
+		{
+			MethodName: "CloseReadSession",
+			Handler:    _NodeProvider_CloseReadSession_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

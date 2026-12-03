@@ -52,6 +52,19 @@ type NodePlugin struct {
 	uploader *objectstorage.Uploader
 	// root confines every local path a caller names.
 	root string
+
+	// sessions holds every open lazy-restore read session. It exists even
+	// when the read server is disabled (readSocketPath == ""); it is simply
+	// never populated in that case, since OpenReadSession refuses with
+	// Unimplemented first.
+	sessions *sessionTable
+	// readSocketPath and readServerCertSHA256 are what OpenReadSession hands
+	// back for a caller to reach the read server (readserver.go) this plugin
+	// runs next to, set by WithReadServer. Empty readSocketPath means no read
+	// server is configured, and OpenReadSession returns Unimplemented, the
+	// same signal an older plugin without the RPC at all gives.
+	readSocketPath       string
+	readServerCertSHA256 [32]byte
 }
 
 // NewNodePlugin returns a NodePlugin that reads and writes local files only
@@ -67,7 +80,7 @@ func NewNodePlugin(client objectstorage.ObjectStorage, root string, uploadMemory
 	if err != nil {
 		return nil, err
 	}
-	p := &NodePlugin{creds: Ambient(client), uploader: uploader, root: filepath.Clean(root)}
+	p := &NodePlugin{creds: Ambient(client), uploader: uploader, root: filepath.Clean(root), sessions: newSessionTable()}
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -81,6 +94,18 @@ type NodeOption func(*NodePlugin)
 // actor JWT each request carries, instead of the ambient client.
 func WithCredentials(creds Credentials) NodeOption {
 	return func(p *NodePlugin) { p.creds = creds }
+}
+
+// WithReadServer enables OpenReadSession, advertising socketPath and
+// certSHA256 (the read server's current TLS leaf certificate digest) to every
+// caller. The read server itself (readserver.go) is a separate component the
+// caller runs and stops on the same socketPath; this option only lets
+// NodePlugin hand out sessions it will serve.
+func WithReadServer(socketPath string, certSHA256 [32]byte) NodeOption {
+	return func(p *NodePlugin) {
+		p.readSocketPath = socketPath
+		p.readServerCertSHA256 = certSHA256
+	}
 }
 
 // FetchSnapshot downloads the requested snapshot files into write_path.

@@ -54,6 +54,16 @@ func (r *refusingObjects) GetObject(ctx context.Context, bucket, object string) 
 	return r.memObjects.GetObject(ctx, bucket, object)
 }
 
+// GetObjectRange mirrors GetObject's refusal gate, so a refusingObjects
+// client used through OpenReadSession's authorization probe (probeReadAccess)
+// behaves the same as one used through FetchSnapshot's real download.
+func (r *refusingObjects) GetObjectRange(ctx context.Context, bucket, object string, off, n int64) (io.ReadCloser, error) {
+	if !r.allowed.Load() {
+		return nil, r.refuse()
+	}
+	return r.memObjects.GetObjectRange(ctx, bucket, object, off, n)
+}
+
 func (r *refusingObjects) PutObject(ctx context.Context, bucket, object string, body io.Reader) error {
 	if !r.allowed.Load() {
 		// GCS reads the body before it answers, so a refused upload leaves
