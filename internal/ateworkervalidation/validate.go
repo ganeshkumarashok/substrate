@@ -16,6 +16,10 @@ package ateworkervalidation
 
 import (
 	"context"
+	"encoding/hex"
+	"fmt"
+	"path/filepath"
+	"strings"
 
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/resources"
@@ -135,6 +139,96 @@ func ValidateCustom_Container(_ context.Context, _ operation.Operation, fldPath 
 // binaries applied by hand before, shared through internal/resources.
 func ValidateCustom_ActorDirs(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *ateworkerpb.ActorDirs) field.ErrorList {
 	return resources.ValidateActorDirs(value, fldPath)
+}
+
+// lazyRestoreFileKey is the only lazy_restore.files key supported today
+// (spec section 5): ate-checkpointgofer's remote path only ever serves
+// pages.img.
+const lazyRestoreFileKey = "pages.img"
+
+// ValidateCustom_LazyRestore_Capability requires exactly 32 bytes (a
+// 256-bit capability, S1). The value itself never appears in the returned
+// error: it is sensitive even when malformed (S8), so only its length is
+// reported.
+func ValidateCustom_LazyRestore_Capability(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []byte) field.ErrorList {
+	if len(value) != 32 {
+		return field.ErrorList{field.Invalid(fldPath, fmt.Sprintf("%d bytes", len(value)), "must be exactly 32 bytes (256-bit capability)")}
+	}
+	return nil
+}
+
+// ValidateCustom_LazyRestore_ServerCertSha256 requires exactly 32 bytes (a
+// SHA-256 digest, DER-encoded certificate).
+func ValidateCustom_LazyRestore_ServerCertSha256(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []byte) field.ErrorList {
+	if len(value) != 32 {
+		return field.ErrorList{field.Invalid(fldPath, fmt.Sprintf("%d bytes", len(value)), "must be exactly 32 bytes (SHA-256 digest)")}
+	}
+	return nil
+}
+
+// ValidateCustom_LazyRestore_SocketPath requires an absolute path:
+// ate-checkpointgofer dials it directly, with no directory of its own to
+// resolve it against.
+func ValidateCustom_LazyRestore_SocketPath(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	if !filepath.IsAbs(*value) {
+		return field.ErrorList{field.Invalid(fldPath, *value, "must be an absolute path")}
+	}
+	return nil
+}
+
+// ValidateCustom_LazyFile_DataObject requires the plain "<name>.zstd" object
+// name shape OpenReadSessionRequest.objects requires (api/objectstore/v1,
+// spec section 3.1), as defense in depth: this name reaches
+// ate-checkpointgofer's own config parser, which revalidates it
+// independently.
+func ValidateCustom_LazyFile_DataObject(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	return validateLazyObjectName(fldPath, *value, ".zstd")
+}
+
+// ValidateCustom_LazyFile_IndexObject requires the plain "<name>.zidx"
+// object name shape.
+func ValidateCustom_LazyFile_IndexObject(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	return validateLazyObjectName(fldPath, *value, ".zidx")
+}
+
+// validateLazyObjectName requires name to be a non-empty, clean base name
+// (no directory separators or traversal) ending in suffix.
+func validateLazyObjectName(fldPath *field.Path, name, suffix string) field.ErrorList {
+	if !strings.HasSuffix(name, suffix) {
+		return field.ErrorList{field.Invalid(fldPath, name, fmt.Sprintf("must end in %q", suffix))}
+	}
+	if name != filepath.Base(name) || name != filepath.Clean(name) {
+		return field.ErrorList{field.Invalid(fldPath, name, "must be a plain object name, not a path")}
+	}
+	return nil
+}
+
+// ValidateCustom_LazyFile_IndexSha256 requires 64 hex characters (a 32-byte
+// SHA-256 digest), the same shape ate-checkpointgofer's config.go enforces
+// for the identical field.
+func ValidateCustom_LazyFile_IndexSha256(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	if len(*value) != 64 {
+		return field.ErrorList{field.Invalid(fldPath, *value, "must be 64 hex characters (32-byte SHA-256)")}
+	}
+	if _, err := hex.DecodeString(*value); err != nil {
+		return field.ErrorList{field.Invalid(fldPath, *value, "must be hex-encoded")}
+	}
+	return nil
+}
+
+// ValidateCustom_LazyRestore holds files to the one key
+// ate-checkpointgofer's remote path supports today (spec section 5): a
+// request naming any other key is rejected rather than silently ignored, so
+// a future ateworker-gvisor cannot be handed a file set it does not
+// understand.
+func ValidateCustom_LazyRestore(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *ateworkerpb.LazyRestore) field.ErrorList {
+	var errs field.ErrorList
+	for key := range value.GetFiles() {
+		if key != lazyRestoreFileKey {
+			errs = append(errs, field.NotSupported(fldPath.Child("files"), key, []string{lazyRestoreFileKey}))
+		}
+	}
+	return errs
 }
 
 func createOp() operation.Operation {

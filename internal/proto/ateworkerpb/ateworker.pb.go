@@ -1617,7 +1617,16 @@ type RestoreWorkloadRequest struct {
 	//
 	// +k8s:optional
 	// +k8s:format=k8s-uuid
-	ExecutionUid  string `protobuf:"bytes,15,opt,name=execution_uid,json=executionUid,proto3" json:"execution_uid,omitempty"`
+	ExecutionUid string `protobuf:"bytes,15,opt,name=execution_uid,json=executionUid,proto3" json:"execution_uid,omitempty"`
+	// Present iff this restore reads pages.img lazily, through
+	// ate-checkpointgofer, instead of atelet downloading it up front (spec
+	// sections 0 and 5 of the lazy-restore design). atelet sets it only when
+	// --lazy-restore is enabled, the sandbox is gVisor, the snapshot manifest
+	// records an index for pages.img, and the object-store plugin supports
+	// read sessions; otherwise the restore is unchanged and this is absent.
+	//
+	// +k8s:optional
+	LazyRestore   *LazyRestore `protobuf:"bytes,16,opt,name=lazy_restore,json=lazyRestore,proto3,oneof" json:"lazy_restore,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1750,6 +1759,209 @@ func (x *RestoreWorkloadRequest) GetExecutionUid() string {
 	return ""
 }
 
+func (x *RestoreWorkloadRequest) GetLazyRestore() *LazyRestore {
+	if x != nil {
+		return x.LazyRestore
+	}
+	return nil
+}
+
+// LazyFile names the remote objects that serve one checkpoint file's
+// contents lazily, in place of a local file in actor_dirs.restore_dir (spec
+// sections 1 and 4). Only "pages.img" is supported as a files key today.
+type LazyFile struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Base name of the compressed data object, e.g. "pages.img.zstd": the same
+	// sparse-zstd object the non-lazy path already downloads in full.
+	//
+	// +k8s:required
+	// +k8s:maxLength=255
+	// +k8s:customValidation # must look like a <name>.zstd object name
+	DataObject string `protobuf:"bytes,1,opt,name=data_object,json=dataObject,proto3" json:"data_object,omitempty"`
+	// Base name of the random-access index object, e.g. "pages.img.zidx".
+	//
+	// +k8s:required
+	// +k8s:maxLength=255
+	// +k8s:customValidation # must look like a <name>.zidx object name
+	IndexObject string `protobuf:"bytes,2,opt,name=index_object,json=indexObject,proto3" json:"index_object,omitempty"`
+	// SHA-256 of the index object, as 64 hex characters, from the snapshot
+	// manifest's lazyIndexes (spec section 1). ate-checkpointgofer verifies
+	// the index bytes it fetches against this digest and never trusts one read
+	// from shared disk (S3).
+	//
+	// +k8s:required
+	// +k8s:customValidation # 64 hex characters (32-byte SHA-256)
+	IndexSha256   string `protobuf:"bytes,3,opt,name=index_sha256,json=indexSha256,proto3" json:"index_sha256,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LazyFile) Reset() {
+	*x = LazyFile{}
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LazyFile) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LazyFile) ProtoMessage() {}
+
+func (x *LazyFile) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LazyFile.ProtoReflect.Descriptor instead.
+func (*LazyFile) Descriptor() ([]byte, []int) {
+	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *LazyFile) GetDataObject() string {
+	if x != nil {
+		return x.DataObject
+	}
+	return ""
+}
+
+func (x *LazyFile) GetIndexObject() string {
+	if x != nil {
+		return x.IndexObject
+	}
+	return ""
+}
+
+func (x *LazyFile) GetIndexSha256() string {
+	if x != nil {
+		return x.IndexSha256
+	}
+	return ""
+}
+
+// LazyRestore carries one restore's read-session credentials and file set
+// from atelet, which obtained them from the object-store plugin's
+// OpenReadSession (api/objectstore/v1, after the same worker-for-actor JWT
+// check FetchSnapshot already runs), to the worker, which passes them to
+// ate-checkpointgofer through its process environment only, never through
+// actor_dirs.restore_dir or any other shared disk (S1, S2, S3).
+//
+// +k8s:customValidation # files names only "pages.img" for now
+type LazyRestore struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Identifies the session on the plugin's read server. Not secret by
+	// itself: every read also carries capability, below.
+	//
+	// +k8s:required
+	// +k8s:maxLength=255
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// A single-use, 256-bit secret ate-checkpointgofer presents on every read
+	// and on session close, as a bearer credential over the TLS channel pinned
+	// to server_cert_sha256. Never logged, never written to disk other than by
+	// the gofer's own env-only config (S1, S8).
+	//
+	// +k8s:required
+	// +k8s:customValidation # exactly 32 bytes (256-bit capability)
+	Capability []byte `protobuf:"bytes,2,opt,name=capability,proto3" json:"capability,omitempty"`
+	// Unix socket of the plugin's read server, e.g.
+	// /var/lib/ate/objectstore-read/read.sock. ate-checkpointgofer dials it
+	// directly, so it must be an absolute path.
+	//
+	// +k8s:required
+	// +k8s:maxLength=4096 # PATH_MAX
+	// +k8s:customValidation # absolute path
+	SocketPath string `protobuf:"bytes,3,opt,name=socket_path,json=socketPath,proto3" json:"socket_path,omitempty"`
+	// SHA-256 of the read server's current TLS leaf certificate (DER).
+	// ate-checkpointgofer pins it instead of validating a certificate chain,
+	// since the plugin's certificate is self-signed and ephemeral (S2).
+	//
+	// +k8s:required
+	// +k8s:customValidation # exactly 32 bytes (SHA-256 digest)
+	ServerCertSha256 []byte `protobuf:"bytes,4,opt,name=server_cert_sha256,json=serverCertSha256,proto3" json:"server_cert_sha256,omitempty"`
+	// Checkpoint files to serve remotely instead of from
+	// actor_dirs.restore_dir, keyed by the local file name
+	// ate-checkpointgofer knows. Only "pages.img" is supported today.
+	//
+	// +k8s:required
+	// +k8s:maxProperties=1
+	Files         map[string]*LazyFile `protobuf:"bytes,5,rep,name=files,proto3" json:"files,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LazyRestore) Reset() {
+	*x = LazyRestore{}
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LazyRestore) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LazyRestore) ProtoMessage() {}
+
+func (x *LazyRestore) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LazyRestore.ProtoReflect.Descriptor instead.
+func (*LazyRestore) Descriptor() ([]byte, []int) {
+	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *LazyRestore) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *LazyRestore) GetCapability() []byte {
+	if x != nil {
+		return x.Capability
+	}
+	return nil
+}
+
+func (x *LazyRestore) GetSocketPath() string {
+	if x != nil {
+		return x.SocketPath
+	}
+	return ""
+}
+
+func (x *LazyRestore) GetServerCertSha256() []byte {
+	if x != nil {
+		return x.ServerCertSha256
+	}
+	return nil
+}
+
+func (x *LazyRestore) GetFiles() map[string]*LazyFile {
+	if x != nil {
+		return x.Files
+	}
+	return nil
+}
+
 type RestoreWorkloadResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The epoch this worker process registered with.
@@ -1760,7 +1972,7 @@ type RestoreWorkloadResponse struct {
 
 func (x *RestoreWorkloadResponse) Reset() {
 	*x = RestoreWorkloadResponse{}
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[18]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1772,7 +1984,7 @@ func (x *RestoreWorkloadResponse) String() string {
 func (*RestoreWorkloadResponse) ProtoMessage() {}
 
 func (x *RestoreWorkloadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[18]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1785,7 +1997,7 @@ func (x *RestoreWorkloadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreWorkloadResponse.ProtoReflect.Descriptor instead.
 func (*RestoreWorkloadResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{18}
+	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RestoreWorkloadResponse) GetWorkerEpoch() int64 {
@@ -1811,7 +2023,7 @@ type GetWorkloadStatsRequest struct {
 
 func (x *GetWorkloadStatsRequest) Reset() {
 	*x = GetWorkloadStatsRequest{}
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[19]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1823,7 +2035,7 @@ func (x *GetWorkloadStatsRequest) String() string {
 func (*GetWorkloadStatsRequest) ProtoMessage() {}
 
 func (x *GetWorkloadStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[19]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1836,7 +2048,7 @@ func (x *GetWorkloadStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWorkloadStatsRequest.ProtoReflect.Descriptor instead.
 func (*GetWorkloadStatsRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{19}
+	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GetWorkloadStatsRequest) GetActorUid() string {
@@ -1907,7 +2119,7 @@ type WorkloadStatsSample struct {
 
 func (x *WorkloadStatsSample) Reset() {
 	*x = WorkloadStatsSample{}
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[20]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1919,7 +2131,7 @@ func (x *WorkloadStatsSample) String() string {
 func (*WorkloadStatsSample) ProtoMessage() {}
 
 func (x *WorkloadStatsSample) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[20]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1932,7 +2144,7 @@ func (x *WorkloadStatsSample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadStatsSample.ProtoReflect.Descriptor instead.
 func (*WorkloadStatsSample) Descriptor() ([]byte, []int) {
-	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{20}
+	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *WorkloadStatsSample) GetAtespace() string {
@@ -2042,7 +2254,7 @@ type GetWorkloadStatsResponse struct {
 
 func (x *GetWorkloadStatsResponse) Reset() {
 	*x = GetWorkloadStatsResponse{}
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[21]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2054,7 +2266,7 @@ func (x *GetWorkloadStatsResponse) String() string {
 func (*GetWorkloadStatsResponse) ProtoMessage() {}
 
 func (x *GetWorkloadStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[21]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2067,7 +2279,7 @@ func (x *GetWorkloadStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWorkloadStatsResponse.ProtoReflect.Descriptor instead.
 func (*GetWorkloadStatsResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{21}
+	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *GetWorkloadStatsResponse) GetSample() *WorkloadStatsSample {
@@ -2085,7 +2297,7 @@ type GetActiveWorkloadStatsRequest struct {
 
 func (x *GetActiveWorkloadStatsRequest) Reset() {
 	*x = GetActiveWorkloadStatsRequest{}
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[22]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2097,7 +2309,7 @@ func (x *GetActiveWorkloadStatsRequest) String() string {
 func (*GetActiveWorkloadStatsRequest) ProtoMessage() {}
 
 func (x *GetActiveWorkloadStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[22]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2110,7 +2322,7 @@ func (x *GetActiveWorkloadStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetActiveWorkloadStatsRequest.ProtoReflect.Descriptor instead.
 func (*GetActiveWorkloadStatsRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{22}
+	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{24}
 }
 
 type GetActiveWorkloadStatsResponse struct {
@@ -2130,7 +2342,7 @@ type GetActiveWorkloadStatsResponse struct {
 
 func (x *GetActiveWorkloadStatsResponse) Reset() {
 	*x = GetActiveWorkloadStatsResponse{}
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[23]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2142,7 +2354,7 @@ func (x *GetActiveWorkloadStatsResponse) String() string {
 func (*GetActiveWorkloadStatsResponse) ProtoMessage() {}
 
 func (x *GetActiveWorkloadStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[23]
+	mi := &file_internal_proto_ateworkerpb_ateworker_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2155,7 +2367,7 @@ func (x *GetActiveWorkloadStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetActiveWorkloadStatsResponse.ProtoReflect.Descriptor instead.
 func (*GetActiveWorkloadStatsResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{23}
+	return file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *GetActiveWorkloadStatsResponse) GetSamples() []*WorkloadStatsSample {
@@ -2271,7 +2483,7 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"actor_dirs\x18\t \x01(\v2\x14.ateworker.ActorDirsR\tactorDirs\"s\n" +
 	"\x1aCheckpointWorkloadResponse\x12%\n" +
 	"\x0esnapshot_files\x18\x01 \x03(\tR\rsnapshotFiles\x12.\n" +
-	"\x13data_snapshot_files\x18\x02 \x03(\tR\x11dataSnapshotFiles\"\xb1\x06\n" +
+	"\x13data_snapshot_files\x18\x02 \x03(\tR\x11dataSnapshotFiles\"\x82\a\n" +
 	"\x16RestoreWorkloadRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1d\n" +
 	"\n" +
@@ -2290,11 +2502,32 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\n" +
 	"actor_dirs\x18\r \x01(\v2\x14.ateworker.ActorDirsR\tactorDirs\x120\n" +
 	"\x14preserve_restore_dir\x18\x0e \x01(\bR\x12preserveRestoreDir\x12#\n" +
-	"\rexecution_uid\x18\x0f \x01(\tR\fexecutionUid\x1aD\n" +
+	"\rexecution_uid\x18\x0f \x01(\tR\fexecutionUid\x12>\n" +
+	"\flazy_restore\x18\x10 \x01(\v2\x16.ateworker.LazyRestoreH\x01R\vlazyRestore\x88\x01\x01\x1aD\n" +
 	"\x16RuntimeAssetPathsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
-	"\x0f_egress_gateway\"<\n" +
+	"\x0f_egress_gatewayB\x0f\n" +
+	"\r_lazy_restore\"q\n" +
+	"\bLazyFile\x12\x1f\n" +
+	"\vdata_object\x18\x01 \x01(\tR\n" +
+	"dataObject\x12!\n" +
+	"\findex_object\x18\x02 \x01(\tR\vindexObject\x12!\n" +
+	"\findex_sha256\x18\x03 \x01(\tR\vindexSha256\"\xa8\x02\n" +
+	"\vLazyRestore\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12#\n" +
+	"\n" +
+	"capability\x18\x02 \x01(\fB\x03\x80\x01\x01R\n" +
+	"capability\x12\x1f\n" +
+	"\vsocket_path\x18\x03 \x01(\tR\n" +
+	"socketPath\x12,\n" +
+	"\x12server_cert_sha256\x18\x04 \x01(\fR\x10serverCertSha256\x127\n" +
+	"\x05files\x18\x05 \x03(\v2!.ateworker.LazyRestore.FilesEntryR\x05files\x1aM\n" +
+	"\n" +
+	"FilesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
+	"\x05value\x18\x02 \x01(\v2\x13.ateworker.LazyFileR\x05value:\x028\x01\"<\n" +
 	"\x17RestoreWorkloadResponse\x12!\n" +
 	"\fworker_epoch\x18\x01 \x01(\x03R\vworkerEpoch\"6\n" +
 	"\x17GetWorkloadStatsRequest\x12\x1b\n" +
@@ -2351,7 +2584,7 @@ func file_internal_proto_ateworkerpb_ateworker_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_proto_ateworkerpb_ateworker_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_internal_proto_ateworkerpb_ateworker_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
+var file_internal_proto_ateworkerpb_ateworker_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
 var file_internal_proto_ateworkerpb_ateworker_proto_goTypes = []any{
 	(SnapshotFidelity)(0),                  // 0: ateworker.SnapshotFidelity
 	(StatsSource)(0),                       // 1: ateworker.StatsSource
@@ -2373,20 +2606,23 @@ var file_internal_proto_ateworkerpb_ateworker_proto_goTypes = []any{
 	(*CheckpointWorkloadRequest)(nil),      // 17: ateworker.CheckpointWorkloadRequest
 	(*CheckpointWorkloadResponse)(nil),     // 18: ateworker.CheckpointWorkloadResponse
 	(*RestoreWorkloadRequest)(nil),         // 19: ateworker.RestoreWorkloadRequest
-	(*RestoreWorkloadResponse)(nil),        // 20: ateworker.RestoreWorkloadResponse
-	(*GetWorkloadStatsRequest)(nil),        // 21: ateworker.GetWorkloadStatsRequest
-	(*WorkloadStatsSample)(nil),            // 22: ateworker.WorkloadStatsSample
-	(*GetWorkloadStatsResponse)(nil),       // 23: ateworker.GetWorkloadStatsResponse
-	(*GetActiveWorkloadStatsRequest)(nil),  // 24: ateworker.GetActiveWorkloadStatsRequest
-	(*GetActiveWorkloadStatsResponse)(nil), // 25: ateworker.GetActiveWorkloadStatsResponse
-	nil,                                    // 26: ateworker.RunWorkloadRequest.RuntimeAssetPathsEntry
-	nil,                                    // 27: ateworker.RestoreWorkloadRequest.RuntimeAssetPathsEntry
+	(*LazyFile)(nil),                       // 20: ateworker.LazyFile
+	(*LazyRestore)(nil),                    // 21: ateworker.LazyRestore
+	(*RestoreWorkloadResponse)(nil),        // 22: ateworker.RestoreWorkloadResponse
+	(*GetWorkloadStatsRequest)(nil),        // 23: ateworker.GetWorkloadStatsRequest
+	(*WorkloadStatsSample)(nil),            // 24: ateworker.WorkloadStatsSample
+	(*GetWorkloadStatsResponse)(nil),       // 25: ateworker.GetWorkloadStatsResponse
+	(*GetActiveWorkloadStatsRequest)(nil),  // 26: ateworker.GetActiveWorkloadStatsRequest
+	(*GetActiveWorkloadStatsResponse)(nil), // 27: ateworker.GetActiveWorkloadStatsResponse
+	nil,                                    // 28: ateworker.RunWorkloadRequest.RuntimeAssetPathsEntry
+	nil,                                    // 29: ateworker.RestoreWorkloadRequest.RuntimeAssetPathsEntry
+	nil,                                    // 30: ateworker.LazyRestore.FilesEntry
 }
 var file_internal_proto_ateworkerpb_ateworker_proto_depIdxs = []int32{
 	7,  // 0: ateworker.TerminateWorkloadRequest.spec:type_name -> ateworker.WorkloadSpec
 	2,  // 1: ateworker.TerminateWorkloadRequest.actor_dirs:type_name -> ateworker.ActorDirs
 	7,  // 2: ateworker.RunWorkloadRequest.spec:type_name -> ateworker.WorkloadSpec
-	26, // 3: ateworker.RunWorkloadRequest.runtime_asset_paths:type_name -> ateworker.RunWorkloadRequest.RuntimeAssetPathsEntry
+	28, // 3: ateworker.RunWorkloadRequest.runtime_asset_paths:type_name -> ateworker.RunWorkloadRequest.RuntimeAssetPathsEntry
 	6,  // 4: ateworker.RunWorkloadRequest.egress_gateway:type_name -> ateworker.EgressGateway
 	11, // 5: ateworker.RunWorkloadRequest.resources:type_name -> ateworker.ResourceRequirements
 	2,  // 6: ateworker.RunWorkloadRequest.actor_dirs:type_name -> ateworker.ActorDirs
@@ -2405,31 +2641,34 @@ var file_internal_proto_ateworkerpb_ateworker_proto_depIdxs = []int32{
 	0,  // 19: ateworker.CheckpointWorkloadRequest.fidelity:type_name -> ateworker.SnapshotFidelity
 	2,  // 20: ateworker.CheckpointWorkloadRequest.actor_dirs:type_name -> ateworker.ActorDirs
 	7,  // 21: ateworker.RestoreWorkloadRequest.spec:type_name -> ateworker.WorkloadSpec
-	27, // 22: ateworker.RestoreWorkloadRequest.runtime_asset_paths:type_name -> ateworker.RestoreWorkloadRequest.RuntimeAssetPathsEntry
+	29, // 22: ateworker.RestoreWorkloadRequest.runtime_asset_paths:type_name -> ateworker.RestoreWorkloadRequest.RuntimeAssetPathsEntry
 	0,  // 23: ateworker.RestoreWorkloadRequest.fidelity:type_name -> ateworker.SnapshotFidelity
 	6,  // 24: ateworker.RestoreWorkloadRequest.egress_gateway:type_name -> ateworker.EgressGateway
 	11, // 25: ateworker.RestoreWorkloadRequest.resources:type_name -> ateworker.ResourceRequirements
 	2,  // 26: ateworker.RestoreWorkloadRequest.actor_dirs:type_name -> ateworker.ActorDirs
-	1,  // 27: ateworker.WorkloadStatsSample.source:type_name -> ateworker.StatsSource
-	22, // 28: ateworker.GetWorkloadStatsResponse.sample:type_name -> ateworker.WorkloadStatsSample
-	22, // 29: ateworker.GetActiveWorkloadStatsResponse.samples:type_name -> ateworker.WorkloadStatsSample
-	5,  // 30: ateworker.Worker.RunWorkload:input_type -> ateworker.RunWorkloadRequest
-	17, // 31: ateworker.Worker.CheckpointWorkload:input_type -> ateworker.CheckpointWorkloadRequest
-	19, // 32: ateworker.Worker.RestoreWorkload:input_type -> ateworker.RestoreWorkloadRequest
-	21, // 33: ateworker.Worker.GetWorkloadStats:input_type -> ateworker.GetWorkloadStatsRequest
-	24, // 34: ateworker.Worker.GetActiveWorkloadStats:input_type -> ateworker.GetActiveWorkloadStatsRequest
-	3,  // 35: ateworker.Worker.TerminateWorkload:input_type -> ateworker.TerminateWorkloadRequest
-	16, // 36: ateworker.Worker.RunWorkload:output_type -> ateworker.RunWorkloadResponse
-	18, // 37: ateworker.Worker.CheckpointWorkload:output_type -> ateworker.CheckpointWorkloadResponse
-	20, // 38: ateworker.Worker.RestoreWorkload:output_type -> ateworker.RestoreWorkloadResponse
-	23, // 39: ateworker.Worker.GetWorkloadStats:output_type -> ateworker.GetWorkloadStatsResponse
-	25, // 40: ateworker.Worker.GetActiveWorkloadStats:output_type -> ateworker.GetActiveWorkloadStatsResponse
-	4,  // 41: ateworker.Worker.TerminateWorkload:output_type -> ateworker.TerminateWorkloadResponse
-	36, // [36:42] is the sub-list for method output_type
-	30, // [30:36] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	21, // 27: ateworker.RestoreWorkloadRequest.lazy_restore:type_name -> ateworker.LazyRestore
+	30, // 28: ateworker.LazyRestore.files:type_name -> ateworker.LazyRestore.FilesEntry
+	1,  // 29: ateworker.WorkloadStatsSample.source:type_name -> ateworker.StatsSource
+	24, // 30: ateworker.GetWorkloadStatsResponse.sample:type_name -> ateworker.WorkloadStatsSample
+	24, // 31: ateworker.GetActiveWorkloadStatsResponse.samples:type_name -> ateworker.WorkloadStatsSample
+	20, // 32: ateworker.LazyRestore.FilesEntry.value:type_name -> ateworker.LazyFile
+	5,  // 33: ateworker.Worker.RunWorkload:input_type -> ateworker.RunWorkloadRequest
+	17, // 34: ateworker.Worker.CheckpointWorkload:input_type -> ateworker.CheckpointWorkloadRequest
+	19, // 35: ateworker.Worker.RestoreWorkload:input_type -> ateworker.RestoreWorkloadRequest
+	23, // 36: ateworker.Worker.GetWorkloadStats:input_type -> ateworker.GetWorkloadStatsRequest
+	26, // 37: ateworker.Worker.GetActiveWorkloadStats:input_type -> ateworker.GetActiveWorkloadStatsRequest
+	3,  // 38: ateworker.Worker.TerminateWorkload:input_type -> ateworker.TerminateWorkloadRequest
+	16, // 39: ateworker.Worker.RunWorkload:output_type -> ateworker.RunWorkloadResponse
+	18, // 40: ateworker.Worker.CheckpointWorkload:output_type -> ateworker.CheckpointWorkloadResponse
+	22, // 41: ateworker.Worker.RestoreWorkload:output_type -> ateworker.RestoreWorkloadResponse
+	25, // 42: ateworker.Worker.GetWorkloadStats:output_type -> ateworker.GetWorkloadStatsResponse
+	27, // 43: ateworker.Worker.GetActiveWorkloadStats:output_type -> ateworker.GetActiveWorkloadStatsResponse
+	4,  // 44: ateworker.Worker.TerminateWorkload:output_type -> ateworker.TerminateWorkloadResponse
+	39, // [39:45] is the sub-list for method output_type
+	33, // [33:39] is the sub-list for method input_type
+	33, // [33:33] is the sub-list for extension type_name
+	33, // [33:33] is the sub-list for extension extendee
+	0,  // [0:33] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_ateworkerpb_ateworker_proto_init() }
@@ -2445,7 +2684,7 @@ func file_internal_proto_ateworkerpb_ateworker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_ateworkerpb_ateworker_proto_rawDesc), len(file_internal_proto_ateworkerpb_ateworker_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   26,
+			NumMessages:   29,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

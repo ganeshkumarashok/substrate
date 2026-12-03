@@ -15,6 +15,7 @@
 package ateworkervalidation
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -612,6 +613,34 @@ func validRestoreWorkloadRequest(mutate ...func(*ateworkerpb.RestoreWorkloadRequ
 	return r
 }
 
+// validCapability and validCertDigest are well-formed 32-byte values for
+// lazy_restore's capability and server_cert_sha256 fields: the tests below
+// exercise their *shape* (length), never a real secret.
+var (
+	validCapability = bytes.Repeat([]byte{0x11}, 32)
+	validCertDigest = bytes.Repeat([]byte{0x22}, 32)
+)
+
+func validLazyRestore(mutate ...func(*ateworkerpb.LazyRestore)) *ateworkerpb.LazyRestore {
+	lr := &ateworkerpb.LazyRestore{
+		SessionId:        "0123456789abcdef",
+		Capability:       validCapability,
+		SocketPath:       "/var/lib/ate/objectstore-read/read.sock",
+		ServerCertSha256: validCertDigest,
+		Files: map[string]*ateworkerpb.LazyFile{
+			"pages.img": {
+				DataObject:  "pages.img.zstd",
+				IndexObject: "pages.img.zidx",
+				IndexSha256: strings.Repeat("ab", 32),
+			},
+		},
+	}
+	for _, m := range mutate {
+		m(lr)
+	}
+	return lr
+}
+
 // Restore shares its identity, size, and asset fields with Run, which the
 // Run table covers; this table holds the shared gates at one case each and
 // covers what only Restore has.
@@ -694,6 +723,104 @@ func TestValidateRestoreWorkloadRequest(t *testing.T) {
 		name: "fidelity past the enum",
 		obj:  valid(func(r *ateworkerpb.RestoreWorkloadRequest) { r.Fidelity = ateworkerpb.SnapshotFidelity(4) }),
 		want: field.ErrorList{field.Invalid(field.NewPath("fidelity"), nil, "").WithOrigin("maximum")},
+	}, {
+		name: "valid lazy_restore",
+		obj:  valid(func(r *ateworkerpb.RestoreWorkloadRequest) { r.LazyRestore = validLazyRestore() }),
+	}, {
+		name: "lazy_restore missing session_id",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.SessionId = "" })
+		}),
+		want: field.ErrorList{field.Required(field.NewPath("lazy_restore", "session_id"), "")},
+	}, {
+		name: "lazy_restore capability too short",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.Capability = validCapability[:16] })
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "capability"), nil, "")},
+	}, {
+		name: "lazy_restore capability too long",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.Capability = append(validCapability, 0) })
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "capability"), nil, "")},
+	}, {
+		name: "lazy_restore missing capability",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.Capability = nil })
+		}),
+		want: field.ErrorList{field.Required(field.NewPath("lazy_restore", "capability"), "")},
+	}, {
+		name: "lazy_restore server_cert_sha256 wrong length",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.ServerCertSha256 = validCertDigest[:31] })
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "server_cert_sha256"), nil, "")},
+	}, {
+		name: "lazy_restore socket_path relative",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.SocketPath = "relative/read.sock" })
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "socket_path"), nil, "")},
+	}, {
+		name: "lazy_restore missing files",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.Files = nil })
+		}),
+		want: field.ErrorList{field.Required(field.NewPath("lazy_restore", "files"), "")},
+	}, {
+		name: "lazy_restore unsupported file key",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) {
+				lr.Files = map[string]*ateworkerpb.LazyFile{"checkpoint.img": lr.Files["pages.img"]}
+			})
+		}),
+		want: field.ErrorList{field.NotSupported(field.NewPath("lazy_restore", "files"), "checkpoint.img", []string{lazyRestoreFileKey})},
+	}, {
+		name: "lazy_restore too many file keys",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) {
+				lr.Files["other"] = &ateworkerpb.LazyFile{DataObject: "other.zstd", IndexObject: "other.zidx", IndexSha256: strings.Repeat("cd", 32)}
+			})
+		}),
+		// A second key is both over maxProperties and not the one supported
+		// file key, so both checks fire.
+		want: field.ErrorList{
+			field.TooMany(field.NewPath("lazy_restore", "files"), 2, 1).WithOrigin("maxProperties"),
+			field.NotSupported(field.NewPath("lazy_restore", "files"), "other", []string{lazyRestoreFileKey}),
+		},
+	}, {
+		name: "lazy_restore data_object missing .zstd suffix",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.Files["pages.img"].DataObject = "pages.img" })
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "files").Key("pages.img").Child("data_object"), nil, "")},
+	}, {
+		name: "lazy_restore data_object is a path",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.Files["pages.img"].DataObject = "../pages.img.zstd" })
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "files").Key("pages.img").Child("data_object"), nil, "")},
+	}, {
+		name: "lazy_restore index_object missing .zidx suffix",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.Files["pages.img"].IndexObject = "pages.img.zstd" })
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "files").Key("pages.img").Child("index_object"), nil, "")},
+	}, {
+		name: "lazy_restore index_sha256 not hex",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) {
+				lr.Files["pages.img"].IndexSha256 = strings.Repeat("zz", 32)
+			})
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "files").Key("pages.img").Child("index_sha256"), nil, "")},
+	}, {
+		name: "lazy_restore index_sha256 wrong length",
+		obj: valid(func(r *ateworkerpb.RestoreWorkloadRequest) {
+			r.LazyRestore = validLazyRestore(func(lr *ateworkerpb.LazyRestore) { lr.Files["pages.img"].IndexSha256 = "abcd" })
+		}),
+		want: field.ErrorList{field.Invalid(field.NewPath("lazy_restore", "files").Key("pages.img").Child("index_sha256"), nil, "")},
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

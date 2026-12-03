@@ -583,6 +583,96 @@ message RestoreWorkloadRequest {
   // +k8s:optional
   // +k8s:format=k8s-uuid
   string execution_uid = 15;
+
+  // Present iff this restore reads pages.img lazily, through
+  // ate-checkpointgofer, instead of atelet downloading it up front (spec
+  // sections 0 and 5 of the lazy-restore design). atelet sets it only when
+  // --lazy-restore is enabled, the sandbox is gVisor, the snapshot manifest
+  // records an index for pages.img, and the object-store plugin supports
+  // read sessions; otherwise the restore is unchanged and this is absent.
+  //
+  // +k8s:optional
+  optional LazyRestore lazy_restore = 16;
+}
+
+// LazyFile names the remote objects that serve one checkpoint file's
+// contents lazily, in place of a local file in actor_dirs.restore_dir (spec
+// sections 1 and 4). Only "pages.img" is supported as a files key today.
+message LazyFile {
+  // Base name of the compressed data object, e.g. "pages.img.zstd": the same
+  // sparse-zstd object the non-lazy path already downloads in full.
+  //
+  // +k8s:required
+  // +k8s:maxLength=255
+  // +k8s:customValidation # must look like a <name>.zstd object name
+  string data_object = 1;
+
+  // Base name of the random-access index object, e.g. "pages.img.zidx".
+  //
+  // +k8s:required
+  // +k8s:maxLength=255
+  // +k8s:customValidation # must look like a <name>.zidx object name
+  string index_object = 2;
+
+  // SHA-256 of the index object, as 64 hex characters, from the snapshot
+  // manifest's lazyIndexes (spec section 1). ate-checkpointgofer verifies
+  // the index bytes it fetches against this digest and never trusts one read
+  // from shared disk (S3).
+  //
+  // +k8s:required
+  // +k8s:customValidation # 64 hex characters (32-byte SHA-256)
+  string index_sha256 = 3;
+}
+
+// LazyRestore carries one restore's read-session credentials and file set
+// from atelet, which obtained them from the object-store plugin's
+// OpenReadSession (api/objectstore/v1, after the same worker-for-actor JWT
+// check FetchSnapshot already runs), to the worker, which passes them to
+// ate-checkpointgofer through its process environment only, never through
+// actor_dirs.restore_dir or any other shared disk (S1, S2, S3).
+//
+// +k8s:customValidation # files names only "pages.img" for now
+message LazyRestore {
+  // Identifies the session on the plugin's read server. Not secret by
+  // itself: every read also carries capability, below.
+  //
+  // +k8s:required
+  // +k8s:maxLength=255
+  string session_id = 1;
+
+  // A single-use, 256-bit secret ate-checkpointgofer presents on every read
+  // and on session close, as a bearer credential over the TLS channel pinned
+  // to server_cert_sha256. Never logged, never written to disk other than by
+  // the gofer's own env-only config (S1, S8).
+  //
+  // +k8s:required
+  // +k8s:customValidation # exactly 32 bytes (256-bit capability)
+  bytes capability = 2 [ debug_redact = true ];
+
+  // Unix socket of the plugin's read server, e.g.
+  // /var/lib/ate/objectstore-read/read.sock. ate-checkpointgofer dials it
+  // directly, so it must be an absolute path.
+  //
+  // +k8s:required
+  // +k8s:maxLength=4096 # PATH_MAX
+  // +k8s:customValidation # absolute path
+  string socket_path = 3;
+
+  // SHA-256 of the read server's current TLS leaf certificate (DER).
+  // ate-checkpointgofer pins it instead of validating a certificate chain,
+  // since the plugin's certificate is self-signed and ephemeral (S2).
+  //
+  // +k8s:required
+  // +k8s:customValidation # exactly 32 bytes (SHA-256 digest)
+  bytes server_cert_sha256 = 4;
+
+  // Checkpoint files to serve remotely instead of from
+  // actor_dirs.restore_dir, keyed by the local file name
+  // ate-checkpointgofer knows. Only "pages.img" is supported today.
+  //
+  // +k8s:required
+  // +k8s:maxProperties=1
+  map<string, LazyFile> files = 5;
 }
 
 message RestoreWorkloadResponse {
