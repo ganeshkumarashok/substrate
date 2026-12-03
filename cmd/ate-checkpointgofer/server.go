@@ -24,6 +24,7 @@ import (
 	"log"
 	"path/filepath"
 	"runtime"
+	"sync"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -72,6 +73,14 @@ type goferServer struct {
 	cancel context.CancelFunc
 
 	stats *statsRecorder
+
+	// remoteMu guards remoteFiles: openRemote records each remote file it
+	// successfully opens here, and writeStats reads them back at shutdown
+	// (after every reader has already been closed - see Destroy) to attach
+	// each one's final remoteFileStats. OpenRead calls are not documented as
+	// serialized, so this needs its own lock rather than reusing stats.mu.
+	remoteMu    sync.Mutex
+	remoteFiles map[string]remoteFile
 }
 
 // newGoferServer opens restore_dir and returns a goferServer ready to be
@@ -91,6 +100,7 @@ func newGoferServer(cfg *config, logger *log.Logger) (*goferServer, error) {
 		ctx:          ctx,
 		cancel:       cancel,
 		stats:        newStatsRecorder(),
+		remoteFiles:  make(map[string]remoteFile),
 	}, nil
 }
 
@@ -282,6 +292,9 @@ func (g *goferServer) openRemote(name string, lf lazyFile) (stateio.AsyncReader,
 		return nil, wrapped
 	}
 	g.stats.recordOpen(name, false, rf.Size())
+	g.remoteMu.Lock()
+	g.remoteFiles[name] = rf
+	g.remoteMu.Unlock()
 	return stateio.NewIOReader(rf, remoteMaxFetchBytes, remoteMaxRanges, remoteMaxParallel), nil
 }
 
@@ -316,6 +329,17 @@ func (g *goferServer) writeStats() {
 	if g.cfg.StatsPath == "" {
 		return
 	}
+	// Every remote file's reader (and, for the last one, the shared
+	// session) has already been closed by this point (see Destroy's doc
+	// comment above), but closing never clears a *lazysnapshot.ReaderAt's
+	// counters, so its Stats() is still exactly the final tally.
+	g.remoteMu.Lock()
+	for name, rf := range g.remoteFiles {
+		if sp, ok := rf.(remoteFileStatsProvider); ok {
+			g.stats.attachRemoteStats(name, sp.Stats())
+		}
+	}
+	g.remoteMu.Unlock()
 	snap := g.stats.snapshot(g.cfg.passthrough())
 	b, err := snap.marshal()
 	if err != nil {

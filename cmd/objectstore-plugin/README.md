@@ -149,6 +149,76 @@ short grace period before the process exits.
 See `pkg/lazysnapshot` for the client side (`NewHTTPFetcher`), and the design
 doc's §7.3 for the threat model this implements.
 
+### Indexed uploads (`index_files`)
+
+`UploadSnapshot`'s `index_files` (a subset of `files`) additionally builds a
+`<file>.zidx` frame index next to `<file>.zstd`, via
+`objectstorage.Uploader.SendFileIndexed`, and reports `sha256(index)` in the
+response's `index_sha256`, keyed by file name — the digest atelet stores in
+the manifest so a restoring gofer can verify the index before trusting it
+(spec §1, §S3). An `index_files` entry outside `files`, naming the manifest,
+or duplicated is `INVALID_ARGUMENT`. Order, per spec §1, is the data object,
+then its index, then (unchanged) the manifest last; `uploadIndexed` runs both
+uploads for one file inside a single credential-retry attempt (`transfer.do`),
+so a credential refusal retries the data object and its index together, never
+one against the other's attempt (`SendFileIndexed`'s own doc comment: an index
+must only ever describe the bytes its own call just wrote).
+
+`--lazy-frame-size` (default `1Mi`) sets the zstd frame size `SendFileIndexed`
+cuts for an indexed file, as a Kubernetes quantity, clamped to
+`SendFileIndexed`'s own `[1Mi, 8Mi]` bounds. 1 MiB (vs. the 8 MiB a
+non-indexed upload uses) costs about 0.02–0.03% worse compression on
+realistic memory-image content (measured by
+`TestCompressionRatioByFrameSize`, `pkg/objectstorage`) in exchange for
+roughly 8x finer demand-fetch granularity during a lazy restore.
+
+#### The ranged/parallel-part upload path, and why `SendFileIndexed` not using it is not a gap for this install
+
+`SendFile` (today's non-indexed path) can upload a large sparse file as
+several range-parallel streams composed server-side afterward
+(`sparseFilePutter`/`PutSparseFile`, `pkg/objectstorage/gcssparse.go`,
+`gcscompose.go`), each compressing and sending its own byte range of the
+source concurrently. `SendFileIndexed` deliberately never takes that path (see
+its own doc comment): assembling one coherent frame index from several
+concurrently-written, independently-retriable parts is solvable in principle
+(each part's compression is deterministic for identical input and settings;
+an index built from each part's *final successful* attempt, in part order,
+would describe the composed object), but it is nontrivial to get right and
+worth doing only where it actually costs upload throughput.
+
+**It costs nothing on this install's backends.** `sparseFilePutter` is
+implemented by `gcsClient` only (`pkg/objectstorage/gcssparse.go`); `s3Client`
+(`pkg/objectstorage/s3.go`) does not implement it, and has no analogous
+range-parallel-compression path at all — on S3, `SendFile` already always goes
+through the single-compressed-stream path (`sendStreamingZstd`, piped into the
+AWS SDK's own multipart *upload* concurrency, which parallelizes sending
+already-compressed bytes, not compressing them). Since our benchmark backend
+is S3 (via s3proxy, fronting Azure Blob) and rustfs (also served through
+`s3Client` — see `s3bench_test.go`), `SendFileIndexed`'s single-stream
+compression is exactly what `SendFile` already does for every upload on these
+backends, indexed or not: there is no regression to make up, and nothing here
+needed a new parallel-part implementation to prove safe.
+
+**The gap is real, but only on GCS**, which this plugin also supports
+(`ATE_STORAGE_BACKEND` unset) but is not what lazy restore is benchmarked
+against. Using the GKE throughput numbers already measured for this path
+(`pkg/objectstorage/sparseparts.go`'s sizing comment: 1 stream ~87–107 MiB/s,
+4 streams ~233–257, 8–12 streams ~518–622) against a 4 GiB, fully-resident
+`pages.img` (`sparsePartCount` would plan 12 parts: `min(max(4096/64, 2), 12)`):
+
+| path | streams | throughput | 4 GiB upload time |
+|---|---|---|---|
+| `SendFile` (non-indexed, today) | 12 (ranged) | ~520–620 MiB/s | ~6.6–7.9 s |
+| `SendFileIndexed` (always single-stream) | 1 | ~87–107 MiB/s | ~38–47 s |
+
+So enabling lazy-restore indexing against a GCS backend would add on the
+order of **30–40 seconds** to the upload side of a worst-case (near-fully
+resident) 4 GiB suspend — a real cost, but one that only matters if and when
+this plugin is run against GCS with `--lazy-frame-size`/`index_files` in use.
+Revisit a GCS-specific ranged-indexed path (per the paragraph above) if that
+combination is ever benchmarked or deployed; it is out of scope here because
+it would not be exercised by, or improve, this install's actual backends.
+
 ### Validation
 
 ```sh

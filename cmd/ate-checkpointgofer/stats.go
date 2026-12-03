@@ -36,6 +36,12 @@ type fileStats struct {
 	// returned from this package never include sensitive values (see
 	// config.go), so this is safe to persist and log.
 	Error string `json:"error,omitempty"`
+	// Remote is set only for a remote (lazily-fetched) file that opened
+	// successfully: pkg/lazysnapshot's own transfer counters plus the
+	// timings spec section 4 asks for (first read, last byte served),
+	// gathered from the remoteFile's remoteFileStatsProvider (remote.go) at
+	// Destroy time, after every reader has already been closed.
+	Remote *remoteFileStats `json:"remote,omitempty"`
 }
 
 // stats is the top-level shape of the JSON written to stats_path. It is
@@ -107,6 +113,25 @@ func (s *statsRecorder) recordOpenErr(name string, local bool, err error) {
 		Source: source,
 		Error:  err.Error(),
 	}
+}
+
+// attachRemoteStats records rs as name's remote transfer stats, if name was
+// already recorded by a prior recordOpen (it always will have been, since
+// openRemote only ever gets a remoteFileStatsProvider to pass here after its
+// own recordOpen already succeeded - see server.go). A name attachRemoteStats
+// does not recognize is silently ignored rather than fabricating a bare
+// entry for it: this is purely an addition to a file's existing stats, never
+// a second way to record that a file was opened.
+func (s *statsRecorder) attachRemoteStats(name string, rs remoteFileStats) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fs, ok := s.files[name]
+	if !ok {
+		return
+	}
+	rsCopy := rs
+	fs.Remote = &rsCopy
+	s.files[name] = fs
 }
 
 // snapshot returns the current stats document.

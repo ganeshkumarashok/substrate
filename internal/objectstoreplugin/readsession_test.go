@@ -145,6 +145,143 @@ func TestOpenReadSessionAuthorizesLikeFetchSnapshot(t *testing.T) {
 	if forces := creds.calls(); len(forces) != 1 || forces[0] {
 		t.Errorf("credential calls = %v, want exactly one, not forced", forces)
 	}
+	// memObjects' GetObjectRange never reports a size (it is a plain
+	// io.NopCloser, not a SizeReporter), and "pages.img.zidx" was never even
+	// put into the backend here: the session must fall back to the flat
+	// default budget, not fail to open or use a bogus one.
+	if got := sessionByteBudget(t, p, resp.GetSessionId()); got != defaultByteBudget {
+		t.Errorf("session byte budget = %d, want the flat default %d (no backend-reported sizes)", got, defaultByteBudget)
+	}
+}
+
+// sessionByteBudget reads back the byte budget openSession computed for id,
+// for tests that check sizedByteBudget's effect end to end through
+// OpenReadSession rather than calling sizedByteBudget directly (session_test.go
+// covers its arithmetic in isolation).
+func sessionByteBudget(t *testing.T, p *NodePlugin, id string) int64 {
+	t.Helper()
+	p.sessions.mu.Lock()
+	defer p.sessions.mu.Unlock()
+	s, ok := p.sessions.byID[id]
+	if !ok {
+		t.Fatalf("session %q not found", id)
+	}
+	return s.byteBudget
+}
+
+// sizedRangeReader wraps a GetObjectRange result to also report a
+// (synthetic) total object size via objectstorage.SizeReporter, modeling what
+// a real S3/GCS backend's ranged-GET response does (rangeget.go) without
+// needing a real Content-Range-speaking server.
+type sizedRangeReader struct {
+	io.ReadCloser
+	size int64
+}
+
+func (s sizedRangeReader) ObjectSize() (int64, bool) { return s.size, true }
+
+// sizedObjects wraps a backend and reports a configured size for any object
+// named in sizes (keyed by "bucket/object", as resolveObjectKeys resolves
+// them), so OpenReadSession's authorization probes also learn real sizes
+// for the session's byte budget (session.go's sizedByteBudget), the way a
+// real backend's ranged-GET response does at no extra round trip.
+type sizedObjects struct {
+	*memObjects
+	sizes map[string]int64
+}
+
+func (s *sizedObjects) GetObjectRange(ctx context.Context, bucket, object string, off, n int64) (io.ReadCloser, error) {
+	rc, err := s.memObjects.GetObjectRange(ctx, bucket, object, off, n)
+	if err != nil {
+		return nil, err
+	}
+	if size, ok := s.sizes[bucket+"/"+object]; ok {
+		return sizedRangeReader{ReadCloser: rc, size: size}, nil
+	}
+	return rc, nil
+}
+
+// sizedCredentials hands out a sizedObjects client regardless of actor_jwt,
+// for tests that only exercise the byte-budget sizing path, not
+// authorization (covered separately by scopedCredentials/fakeCredentials).
+type sizedCredentials struct {
+	backend *memObjects
+	sizes   map[string]int64
+}
+
+func (c *sizedCredentials) Client(context.Context, string, bool) (objectstorage.ObjectStorage, error) {
+	return &sizedObjects{memObjects: c.backend, sizes: c.sizes}, nil
+}
+
+// TestOpenReadSessionSizesByteBudgetFromBackend is the happy path spec 3.2
+// asks for: when every requested object's size is known (from the same
+// 1-byte probes OpenReadSession already issues), the session's byte budget
+// is 3x their sum, not the flat 64 GiB default.
+func TestOpenReadSessionSizesByteBudgetFromBackend(t *testing.T) {
+	backend := newMemObjects()
+	putSnapshotObject(t, backend, testURI, "pages.img.zstd")
+	putSnapshotObject(t, backend, testURI, "pages.img.zidx")
+
+	uri, err := resources.ParseSnapshotURI(testURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket, keys, err := resolveObjectKeys(uri, []string{"pages.img.zstd", "pages.img.zidx"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const zstdSize, zidxSize int64 = 2_000_000_000, 10_000_000
+	sizes := map[string]int64{
+		bucket + "/" + keys["pages.img.zstd"]: zstdSize,
+		bucket + "/" + keys["pages.img.zidx"]: zidxSize,
+	}
+	creds := &sizedCredentials{backend: backend, sizes: sizes}
+	p := newReadSessionPlugin(t, creds, t.TempDir())
+
+	resp, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
+		SnapshotUri: testURI, Objects: []string{"pages.img.zstd", "pages.img.zidx"}, ActorJwt: "jwt",
+	})
+	if err != nil {
+		t.Fatalf("OpenReadSession: %v", err)
+	}
+	want := int64(byteBudgetMultiple) * (zstdSize + zidxSize)
+	if got := sessionByteBudget(t, p, resp.GetSessionId()); got != want {
+		t.Errorf("session byte budget = %d, want %d (%dx the known object sizes)", got, want, byteBudgetMultiple)
+	}
+}
+
+// TestOpenReadSessionFallsBackWhenOneObjectSizeIsUnknown checks the partial
+// case: the first (authorizing) object reports a size, but a later one does
+// not (here, because it was never put into the backend at all — modeling a
+// backend that, for whatever reason, could not report this particular
+// object's size). The session must still open, with the flat default budget,
+// never a budget computed from a partial sum.
+func TestOpenReadSessionFallsBackWhenOneObjectSizeIsUnknown(t *testing.T) {
+	backend := newMemObjects()
+	putSnapshotObject(t, backend, testURI, "pages.img.zstd")
+	// pages.img.zidx is deliberately never put.
+
+	uri, err := resources.ParseSnapshotURI(testURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket, keys, err := resolveObjectKeys(uri, []string{"pages.img.zstd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes := map[string]int64{bucket + "/" + keys["pages.img.zstd"]: 2_000_000_000}
+	creds := &sizedCredentials{backend: backend, sizes: sizes}
+	p := newReadSessionPlugin(t, creds, t.TempDir())
+
+	resp, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
+		SnapshotUri: testURI, Objects: []string{"pages.img.zstd", "pages.img.zidx"}, ActorJwt: "jwt",
+	})
+	if err != nil {
+		t.Fatalf("OpenReadSession: %v", err)
+	}
+	if got := sessionByteBudget(t, p, resp.GetSessionId()); got != defaultByteBudget {
+		t.Errorf("session byte budget = %d, want the flat default %d (one object's size was unknown)", got, defaultByteBudget)
+	}
 }
 
 func TestOpenReadSessionRefusesAnActorsOwnToken(t *testing.T) {
@@ -420,4 +557,3 @@ func TestOpenReadSessionCannotExhaustTheSessionTableWithForeignSnapshots(t *test
 		t.Fatalf("OpenReadSession(own snapshot) after refused foreign attempts = %v", err)
 	}
 }
-

@@ -7,12 +7,11 @@ gVisor-internal `stateipc`/`urpc` protocol on fd 3, instead of the sentry
 opening them directly.
 
 This unit delivers **passthrough mode** (all three files served from a local
-`restore_dir`) complete, with unit tests, negative/security tests, and an
-end-to-end test against gVisor's own `stateipc` client. **Remote mode**
-(fetching `pages.img` lazily from the object-store plugin) is deliberately
-left as a seam - see [Remote seam](#remote-seam-for-the-integration-phase)
-below - for the integration phase, which will add a `pkg/lazysnapshot`
-dependency from units A/C.
+`restore_dir`), with unit tests, negative/security tests, and an end-to-end
+test against gVisor's own `stateipc` client. **Remote mode** (fetching
+`pages.img` lazily from the object-store plugin, through
+`pkg/lazysnapshot`) is implemented in `remote.go` - see
+[Remote mode](#remote-mode) below.
 
 ## Why a nested Go module
 
@@ -55,8 +54,41 @@ docker run --rm \
   -v "$HOME/go/pkg/mod":/go/pkg/mod \
   -w /src/cmd/ate-checkpointgofer \
   golang:1.27 \
-  go test ./... -v -race -count=1
+  sh -c '
+    # Everything except the tests that spawn a real run() subprocess, with
+    # -race: see "hardenSelf and -race do not mix" below for why those few
+    # tests are split into a second, CGO_ENABLED=0 invocation instead.
+    go test ./... -v -race -count=1 -skip "TestRunHardensBeforeAnythingElse|TestRunEndToEnd$|TestRunFailsOnMissingEnvVar|TestRunOversizedGCSOptsFDStillServes" &&
+    CGO_ENABLED=0 go test ./... -v -count=1 -run "TestRunHardensBeforeAnythingElse|TestRunEndToEnd$|TestRunFailsOnMissingEnvVar|TestRunOversizedGCSOptsFDStillServes|TestHelperProcessRun"
+  '
 ```
+
+### `hardenSelf` and `-race` do not mix
+
+`hardenSelf` (main.go) sets `PR_SET_NO_NEW_PRIVS` across every OS thread with
+`syscall.AllThreadsSyscall`, which the Go runtime refuses (`ENOTSUP`)
+whenever the binary has cgo support compiled in - cgo-created threads aren't
+in the runtime's own thread list, so it cannot promise "every thread" once
+any can exist outside that list. `go test -race` forces `CGO_ENABLED=1` (the
+race detector is itself cgo-based); there is no flag that gets both `-race`
+and `CGO_ENABLED=0` in the same test binary. This is a real, permanent
+property of `AllThreadsSyscall`, not a bug to work around: production builds
+are always `CGO_ENABLED=0` (`hack/build-checkpointgofer.sh`), so this never
+fires outside of a `-race` test run.
+
+The four tests this actually touches - `TestRunHardensBeforeAnythingElse`,
+`TestRunEndToEnd`, `TestRunFailsOnMissingEnvVar`,
+`TestRunOversizedGCSOptsFDStillServes` (main_test.go) - all re-exec this test
+binary as a child process (`TestHelperProcessRun`) to call the real `run()`,
+including the real `hardenSelf`; under `-race` that child would always fail
+with "operation not supported", for a reason that has nothing to do with
+whatever the test is actually checking. They are run instead, once, in a
+second `CGO_ENABLED=0` invocation with `-race` left off (matching the only
+configuration `hardenSelf` is ever used in for real), while the race run
+above `-skip`s them. Every other test in this package - including
+`TestNewRemoteFileDefaultFailsClosed`/`TestNewRemoteFileDefaultNeverLeaksCapability`,
+which call `newRemoteFile` directly rather than through a child process - is
+unaffected and still runs under `-race`.
 
 `main.go`, `main_unsupported.go`, `main_test.go`, `server.go`,
 `server_test.go`, and `e2e_test.go` carry a `//go:build linux` (or `!linux`)
@@ -208,12 +240,19 @@ the gofer shuts down - see `stats.go`:
 {
   "version": "<ate-checkpointgofer build version>",
   "gvisor_version": "<pinned gvisor.dev/gvisor module version>",
-  "passthrough": true,
+  "passthrough": false,
   "started_at": "2026-...Z",
   "ended_at": "2026-...Z",
   "files": {
     "checkpoint.img": {"source": "local", "size_bytes": 1234, "opened": true},
-    "pages.img":      {"source": "remote", "size_bytes": 5678, "opened": true}
+    "pages.img": {
+      "source": "remote", "size_bytes": 5678, "opened": true,
+      "remote": {
+        "fetches": 42, "fetched_bytes": 3145728, "frames_decoded": 40,
+        "cache_hits": 2, "digest_failures": 0, "bytes_served": 5678,
+        "first_fetch": "2026-...Z", "first_read_at": "2026-...Z", "last_byte_at": "2026-...Z"
+      }
+    }
   }
 }
 ```
@@ -222,14 +261,25 @@ This is operational visibility (what was served from where, and whether
 anything failed to open) for ateworker-gvisor to log after `runsc wait
 -restore` (spec section 5) - not a byte-accurate transfer ledger (that's
 `pkg/lazysnapshot`'s `Stats()` and the plugin read server's own logs, per
-spec sections 2 and 3.2). It never contains file contents, digests of file
-contents, or the capability (S8).
+spec sections 2 and 3.2), though a remote file's `remote` object is exactly
+that `Stats()` (fetches, fetched_bytes, frames_decoded, cache_hits,
+digest_failures, first_fetch) plus the three fields `Stats()` itself does not
+track: `bytes_served` (bytes actually handed back to the sentry through
+`ReadAt` - not the same as `fetched_bytes`, compressed bytes pulled over the
+wire, once caching and frame coalescing are accounted for),
+`first_read_at`, and `last_byte_at`. It never contains file contents,
+digests of file contents, or the capability (S8). `remote` is populated at
+`Destroy` time (`writeStats` in server.go), after every reader has already
+been closed - closing a `*lazysnapshot.ReaderAt` does not clear its
+counters, so this is still the run's final tally, not a snapshot frozen
+early.
 
-## Remote seam (for the integration phase)
+## Remote mode
 
-`remote.go` defines the boundary the integration phase (which will add a
-`pkg/lazysnapshot` dependency from units A/C) implements against, without
-touching `server.go`:
+`remote.go` implements remote (lazy) reads: `newRemoteFile` builds a
+`pkg/lazysnapshot`-backed `remoteFile` for a configured checkpoint file
+(today, only ever `pages.img` - spec section 1), behind the same seam
+`server.go` has always called through:
 
 ```go
 type remoteFile interface {
@@ -239,27 +289,83 @@ type remoteFile interface {
 }
 
 var newRemoteFile = func(ctx context.Context, cfg remoteFileConfig) (remoteFile, error) {
-    // default: always fails closed (S7) - this unit does not implement
-    // remote fetching.
+    // production: see below.
 }
 ```
 
 `server.go`'s `openRemote` calls `newRemoteFile`, then wraps the result in
 `stateio.NewIOReader(rf, 4<<20, 1024, 16)` exactly as spec section 4
-specifies. `remoteFileConfig` carries the session/capability/socket/cert
-fields from `ATE_LAZY_RESTORE` (already hex/base64-decoded, so `remote.go`
-never has to re-parse or re-validate them) plus the specific file's data and
-index object names and index digest.
+specifies, and records it in `goferServer.remoteFiles` so `writeStats` can
+query its final stats at shutdown. `remoteFileConfig` carries the
+session/capability/socket/cert fields from `ATE_LAZY_RESTORE` (already
+hex/base64-decoded, so `remote.go` never has to re-parse or re-validate
+them) plus the specific file's data and index object names and index digest.
 
-`remote.go`'s doc comment spells out what the production implementation
-needs to do (construct one `lazysnapshot.NewHTTPFetcher` per gofer process,
-fetch and `ParseIndex` the index object, wrap a `lazysnapshot.NewReaderAt` as
-the `remoteFile`, and send the plugin session's `DELETE` exactly once from
-whichever `Close()` runs last). `remote_test.go` and
-`server_test.go`/`e2e_test.go`'s `fakeRemoteFile` exercise the seam itself
-(construction, config plumbing, close-on-reader-close, and - in
-`e2e_test.go` - a full round trip through the real `stateipc` wire protocol)
-without a real plugin or a real `pkg/lazysnapshot` dependency.
+**One shared session per process.** `ATE_LAZY_RESTORE` carries exactly one
+`socket`/`cert_sha256`/`session`/`capability` tuple - one `OpenReadSession`
+call's capability, scoped by the plugin to the file(s) it authorized - so
+every remote file this process ever opens shares one
+`lazysnapshot.HTTPFetcher`. `acquireSession`/`remoteSession.release`
+refcount it: the first `newRemoteFile` call builds it, the last `Close()`
+tears it down (sending the plugin session's `DELETE`), and nothing in
+between does. A second, *different* session tuple requested while one is
+still held is refused outright (an internal-error path that should be
+unreachable in production, since atelet only ever issues one capability per
+restore) rather than silently replacing a session other open remote files
+still depend on.
+
+**Fetching the index.** The index object's exact size is not in config
+(spec section 4). `fetchAndParseIndex` fetches exactly
+`pkg/lazysnapshot.HeaderBytes` first, computes the object's full length from
+it (`lazysnapshot.IndexLength` - see `pkg/lazysnapshot/indexlen.go`), and
+fetches exactly the remainder in a second bounded range read, then
+`lazysnapshot.ParseIndex`s the result against `cfg.IndexSHA256` (never the
+object's own, potentially-tampered claim about itself - S3). A digest
+mismatch, a truncated fetch, or a plugin/socket error at any point is
+returned as an error: `newRemoteFile` always fails closed (S7), and no error
+path here ever includes `cfg.Capability`'s bytes (S1, S8).
+
+**Reading, and stats.** `newRemoteFile` wraps the parsed index and the
+shared session in `lazysnapshot.NewReaderAt(idx, fetcher, cfg.DataObject,
+lazysnapshot.ReaderOptions{})` (the package's own defaults: 8 MiB fetch
+coalescing, 32 MiB decoded-frame cache, 3 retries), and the resulting
+`httpRemoteFile` tracks the three timings `pkg/lazysnapshot.Stats()` does not
+(`first_read_at`, `last_byte_at`, `bytes_served`) alongside it. `Close`
+closes the `ReaderAt` and releases the shared session; `Stats()`
+(`remoteFileStatsProvider`, queried by `writeStats` through a type
+assertion, so `fakeRemoteFile` in the tests below never needs to implement
+it) returns both together as `remoteFileStats`.
+
+`remote_test.go` exercises all of the above (`fetchAndParseIndex` against a
+real index built with `pkg/lazysnapshot.IndexBuilder`, session sharing and
+refcounting across two remote files, stats/timings after a real decoded
+read, the conflicting-session refusal, and - via `newHTTPFetcher`, a second
+seam for substituting a fake in-memory session fetcher - the whole of
+`newRemoteFile` without a real socket) without a real plugin. `remote.go`
+has no gVisor or OS-specific dependency, so it (and `remote_test.go`) build
+and test on every platform, same as before. `server_test.go`/`e2e_test.go`'s
+`fakeRemoteFile` (substituted through `newRemoteFile` itself, unaffected by
+any of the above) continues to exercise `server.go`'s side of the seam -
+construction, config plumbing, close-on-reader-close, and, in
+`e2e_test.go`, a full round trip through the real `stateipc` wire protocol -
+without needing a real `pkg/lazysnapshot` session either.
+
+`remote_e2e_test.go` goes one step further: a real end-to-end test, through
+the real gVisor `stateipc`/`urpc` client, of remote mode with nothing
+substituted - the real `newRemoteFile`, a real TLS connection over a real
+Unix socket (an `httptest.Server` with its `Listener` swapped for one
+listening on that socket), and a real indexed object. Its `fakePluginServer`
+stands in for the real plugin's read server (`internal/objectstoreplugin`,
+a different Go module this one cannot import) with just enough of its HTTP
+surface - a ranged `GET` per object, a `DELETE` that ends the session, one
+capability that authorizes - for `lazysnapshot.HTTPFetcher` to accept it.
+`TestRemoteModeEndToEndThroughRealSockets` reads `pages.img` back whole and
+checks it byte for byte against the source, alongside the other two files
+served locally from `restore_dir` in the same restore, and checks the
+session's `DELETE` fired once the file closed.
+`TestRemoteModeEndToEndFailsClosedOnBadCapability` configures a capability
+the (fake) plugin never issued and checks `OpenRead` fails promptly over the
+wire (S7) rather than hanging or retrying forever.
 
 Note: today only `pages.img` is ever configured as a remote file (spec
 section 1: only `pages.img` is indexed), but nothing in `goferServer` or the
@@ -290,6 +396,46 @@ afterwards:
   becomes exactly one of ours, with a little parallelism headroom since the
   client only ever has one buffered read outstanding at a time for these
   sequentially-read files.
+
+## Packaging
+
+`hack/build-checkpointgofer.sh` cross-compiles this nested module
+(`CGO_ENABLED=0`, required by `setNoNewPrivsAllThreads` above, in addition to
+being what a static, distroless-friendly binary needs) for every
+architecture in `GOARCHES` (default `amd64 arm64`, matching `.ko.yaml`'s
+`defaultPlatforms`), embedding the build version with `-X main.version=...`
+(read back at runtime by `version.go`'s `version`, logged on startup and
+written into `stats.json`):
+
+```sh
+hack/build-checkpointgofer.sh            # builds amd64 and arm64
+GOARCHES=arm64 hack/build-checkpointgofer.sh   # builds just arm64
+```
+
+Each architecture is written to its own gitignored path,
+`cmd/ateworker-gvisor/kodata/ate-checkpointgofer-<arch>`, plus a plain,
+unsuffixed `cmd/ateworker-gvisor/kodata/ate-checkpointgofer` that is always a
+copy of the **amd64** build. `ko` packages `cmd/ateworker-gvisor`'s `kodata`
+directory verbatim into every platform image named in `.ko.yaml`'s
+`defaultPlatforms` - it has no notion of a per-platform kodata file, unlike
+`go build`, which already produces a distinct binary per `GOARCH`. One
+shared, unsuffixed path can therefore only ever be correct for one of the
+two platforms `ko` builds `ateworker-gvisor` for; this script's
+per-architecture files exist so that whichever one is actually right for a
+given image build is available under its own name rather than one
+architecture's binary silently landing in the other's image. The plain
+`ate-checkpointgofer` name is kept pointing at amd64 specifically because
+every ateworker-gvisor node pool today is amd64 (this script's own earlier,
+single-architecture revision only ever produced that path), so nothing that
+already looks for it there needs to change; `ate-checkpointgofer-arm64` is
+there, under its own name, for whenever that changes.
+
+Making the arm64 build - or the right architecture generally, by
+`runtime.GOARCH` - actually reach a restoring sandbox (choosing between
+`ate-checkpointgofer` and `ate-checkpointgofer-<arch>` when creating the
+`runsc-checkpointgofer` symlink `GVISOR_SIDECAR_BINARIES_DIR` expects, spec
+section 5) is ateworker-gvisor Go code, which this script and this unit do
+not touch; see "Known deviations / open items" below.
 
 ## Binary size (`GOOS=linux GOARCH=amd64 CGO_ENABLED=0`)
 
@@ -327,16 +473,16 @@ for why). See `release_test.go` for unit tests of every case and
 `TestRunFailsOnGVisorReleaseMismatch` in `main_test.go` for confirmation that
 it is actually wired into `run()`.
 
-## Known deviations / open items for the integration phase
+## Known deviations / open items
 
 - Spec section 5 says the gofer binary "ships ... at
   `/usr/local/bin/ate-checkpointgofer`"; the task that produced this unit
   instead asked for `hack/build-checkpointgofer.sh` to place it at
   `cmd/ateworker-gvisor/kodata/ate-checkpointgofer`, for `ko`'s kodata
-  convention to copy into the image (under `/var/run/ko`). Reconciling the
-  final in-image path (and the `runsc-checkpointgofer` symlink target in
-  `/run/ate-lazy/<uid>/sidecars/`) is ateworker-gvisor Go code, which this
-  unit does not touch.
+  convention to copy into the image (under `/var/run/ko`) - see
+  [Packaging](#packaging). Reconciling the `runsc-checkpointgofer` symlink
+  target in `/run/ate-lazy/<uid>/sidecars/` is ateworker-gvisor Go code,
+  which this unit does not touch.
 - `--debug-log-fd` is parsed (so argv parsing accepts it) but not wired to a
   separate log stream; everything ate-checkpointgofer logs today is low-
   volume enough to not need a separate debug channel. `--log-fd`, if given,

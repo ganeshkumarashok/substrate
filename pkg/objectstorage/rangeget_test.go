@@ -126,6 +126,111 @@ func TestGCSGetObjectRangeExactLength(t *testing.T) {
 	}
 }
 
+// TestS3GetObjectRangeReportsSize checks that GetObjectRange's result
+// implements SizeReporter from the server's Content-Range header, at no
+// extra request: the lazy-restore plugin's session byte budget
+// (internal/objectstoreplugin's OpenReadSession) relies on this to learn an
+// object's total size from the same 1-byte probe it already issues for
+// authorization.
+func TestS3GetObjectRangeReportsSize(t *testing.T) {
+	const total = 123456
+	store := s3RangeTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", total))
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte{'x'})
+	})
+	rc, err := store.(RangeGetter).GetObjectRange(context.Background(), "bkt", "obj", 0, 1)
+	if err != nil {
+		t.Fatalf("GetObjectRange: %v", err)
+	}
+	defer rc.Close()
+	sr, ok := rc.(SizeReporter)
+	if !ok {
+		t.Fatalf("GetObjectRange's result does not implement SizeReporter")
+	}
+	if size, known := sr.ObjectSize(); !known || size != total {
+		t.Errorf("ObjectSize() = (%d, %v), want (%d, true)", size, known, total)
+	}
+}
+
+// TestS3GetObjectRangeUnknownSizeContentRange checks that an unsatisfiable-
+// range Content-Range ("bytes a-b/*", which S3 sends when it does not know
+// the total) reports no size, rather than a bogus one.
+func TestS3GetObjectRangeUnknownSizeContentRange(t *testing.T) {
+	store := s3RangeTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-0/*")
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte{'x'})
+	})
+	rc, err := store.(RangeGetter).GetObjectRange(context.Background(), "bkt", "obj", 0, 1)
+	if err != nil {
+		t.Fatalf("GetObjectRange: %v", err)
+	}
+	defer rc.Close()
+	sr, ok := rc.(SizeReporter)
+	if !ok {
+		t.Fatalf("GetObjectRange's result does not implement SizeReporter")
+	}
+	if _, known := sr.ObjectSize(); known {
+		t.Errorf("ObjectSize() reported known for an unsatisfiable Content-Range")
+	}
+}
+
+// TestGCSGetObjectRangeReportsSize is TestS3GetObjectRangeReportsSize for
+// GCS: the client library parses the size into the Reader's Attrs for us.
+func TestGCSGetObjectRangeReportsSize(t *testing.T) {
+	const total = 654321
+	store := gcsRangeTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusPartialContent,
+			Header:        http.Header{"Content-Range": {fmt.Sprintf("bytes 0-0/%d", total)}},
+			ContentLength: 1,
+			Body:          io.NopCloser(bytes.NewReader([]byte{'x'})),
+		}, nil
+	}))
+	rc, err := store.(RangeGetter).GetObjectRange(context.Background(), "bkt", "obj", 0, 1)
+	if err != nil {
+		t.Fatalf("GetObjectRange: %v", err)
+	}
+	defer rc.Close()
+	sr, ok := rc.(SizeReporter)
+	if !ok {
+		t.Fatalf("GetObjectRange's result does not implement SizeReporter")
+	}
+	if size, known := sr.ObjectSize(); !known || size != total {
+		t.Errorf("ObjectSize() = (%d, %v), want (%d, true)", size, known, total)
+	}
+}
+
+// TestParseContentRangeTotal is a table test of parseContentRangeTotal's
+// parsing and rejection cases directly, since the S3/GCS tests above only
+// cover the two shapes a real backend sends.
+func TestParseContentRangeTotal(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		header string
+		want   int64
+		wantOK bool
+	}{
+		{"well formed", "bytes 0-99/1000", 1000, true},
+		{"unknown total", "bytes 0-99/*", 0, false},
+		{"empty header", "", 0, false},
+		{"missing unit", "0-99/1000", 0, false},
+		{"missing slash", "bytes 0-99", 0, false},
+		{"non-numeric total", "bytes 0-99/abc", 0, false},
+		{"negative total", "bytes 0-99/-5", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseContentRangeTotal(tc.header)
+			if got != tc.want || ok != tc.wantOK {
+				t.Errorf("parseContentRangeTotal(%q) = (%d, %v), want (%d, %v)", tc.header, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
 // TestS3GetObjectRangeAbsentObject checks that a ranged GET for a missing
 // object maps to ErrObjectNotFound, exactly like a whole-object GetObject
 // (see TestS3GetObjectClassifiesAbsence in s3_test.go).

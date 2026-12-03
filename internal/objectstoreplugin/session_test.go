@@ -16,6 +16,7 @@ package objectstoreplugin
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 )
@@ -37,7 +38,7 @@ func newTestTable(now *time.Time) *sessionTable {
 
 func openTestSession(t *testing.T, tbl *sessionTable, objects map[string]string) (id string, capability []byte) {
 	t.Helper()
-	id, capability, err := tbl.openSession("bucket", objects, &transfer{}, 15*time.Minute, "team-a", "actors/uid1", "snap1")
+	id, capability, err := tbl.openSession("bucket", objects, &transfer{}, 15*time.Minute, "team-a", "actors/uid1", "snap1", unknownObjectBytes)
 	if err != nil {
 		t.Fatalf("openSession: %v", err)
 	}
@@ -211,13 +212,13 @@ func TestAcquireReadConcurrencyCapGlobal(t *testing.T) {
 func TestOpenSessionGlobalCap(t *testing.T) {
 	now := time.Now()
 	tbl := newTestTable(&now) // maxSessions: 2
-	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n"); err != nil {
+	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n", unknownObjectBytes); err != nil {
 		t.Fatalf("openSession #1: %v", err)
 	}
-	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n"); err != nil {
+	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n", unknownObjectBytes); err != nil {
 		t.Fatalf("openSession #2: %v", err)
 	}
-	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n"); !errors.Is(err, errTooManySessions) {
+	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n", unknownObjectBytes); !errors.Is(err, errTooManySessions) {
 		t.Errorf("openSession #3 (over maxSessions=2) = %v, want errTooManySessions", err)
 	}
 }
@@ -229,7 +230,7 @@ func TestOpenSessionReapsExpiredSessionsForRoom(t *testing.T) {
 	_, _ = openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
 
 	now = now.Add(20 * time.Minute) // past id1's and id2's TTL (15 min)
-	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n"); err != nil {
+	if _, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n", unknownObjectBytes); err != nil {
 		t.Fatalf("openSession after both earlier sessions expired = %v, want the reap to make room", err)
 	}
 	tbl.mu.Lock()
@@ -326,5 +327,50 @@ func TestValidCapabilityConstantTimeShapes(t *testing.T) {
 		if validCapability(hash, presented) {
 			t.Errorf("validCapability matched an arbitrary presented value of length %d", len(presented))
 		}
+	}
+}
+
+// TestSizedByteBudget covers sizedByteBudget's arithmetic directly: the
+// 3x-known-sum computation, and every way it must fall back to the table's
+// flat default instead (spec 3.2: "byte budget (default 3 x Σ object sizes
+// once known, else 64 GiB)").
+func TestSizedByteBudget(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // byteBudget (flat default): 1024
+	for _, tc := range []struct {
+		name             string
+		knownObjectBytes int64
+		want             int64
+	}{
+		{"unknown sentinel", unknownObjectBytes, tbl.byteBudget},
+		{"known positive", 100, 300},
+		{"known zero falls back", 0, tbl.byteBudget},
+		{"known negative (not the sentinel) falls back", -5, tbl.byteBudget},
+		{"overflow falls back", math.MaxInt64, tbl.byteBudget},
+		{"just under the overflow boundary does not fall back", math.MaxInt64 / byteBudgetMultiple, (math.MaxInt64 / byteBudgetMultiple) * byteBudgetMultiple},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tbl.sizedByteBudget(tc.knownObjectBytes); got != tc.want {
+				t.Errorf("sizedByteBudget(%d) = %d, want %d", tc.knownObjectBytes, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestOpenSessionUsesSizedByteBudget checks that openSession actually wires
+// knownObjectBytes through to the stored session's byteBudget, rather than
+// sizedByteBudget being correct but unused.
+func TestOpenSessionUsesSizedByteBudget(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now)
+	id, _, err := tbl.openSession("b", map[string]string{"a.zstd": "k"}, &transfer{}, time.Minute, "a", "o", "n", 100)
+	if err != nil {
+		t.Fatalf("openSession: %v", err)
+	}
+	tbl.mu.Lock()
+	got := tbl.byID[id].byteBudget
+	tbl.mu.Unlock()
+	if want := int64(byteBudgetMultiple) * 100; got != want {
+		t.Errorf("session byteBudget = %d, want %d", got, want)
 	}
 }

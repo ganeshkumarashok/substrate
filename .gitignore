@@ -76,3 +76,4 @@ Thumbs.db
 # Built by hack/build-checkpointgofer.sh; ko packages it into the
 # ateworker-gvisor image from here (see cmd/ate-checkpointgofer/README.md).
 /cmd/ateworker-gvisor/kodata/ate-checkpointgofer
+/cmd/ateworker-gvisor/kodata/ate-checkpointgofer-*
