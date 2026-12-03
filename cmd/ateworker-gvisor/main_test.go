@@ -147,6 +147,58 @@ func TestRestoreWorkloadRejectsUnsupportedFidelity(t *testing.T) {
 	}
 }
 
+// TestRestoreWorkloadRejectsLazyRestoreWithoutMemoryFidelity: lazy_restore
+// only ever applies to a MEMORY-fidelity restore (pages.img is a MEMORY-only
+// concept - see fscheckpoint.go), so a request that sets it for any other
+// fidelity is rejected before the runsc path is even looked at (the same
+// "zero service can still reject" shape as
+// TestRestoreWorkloadRejectsUnsupportedFidelity).
+func TestRestoreWorkloadRejectsLazyRestoreWithoutMemoryFidelity(t *testing.T) {
+	// Unlike TestRestoreWorkloadRejectsUnsupportedFidelity's 0/99 (invalid
+	// enum values the generated validator itself rejects before epoch.Require
+	// is ever reached), VOLUMES and ROOTFS are both otherwise-valid,
+	// supported fidelities, so the check under test here runs after
+	// epoch.Require - the service needs to look registered to reach it (the
+	// same reason TestRPCsRejectUntrustedRunscPath does this).
+	s := &AteWorkerService{}
+	s.epoch.Store(1)
+	for _, fidelity := range []ateworkerpb.SnapshotFidelity{
+		ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+		ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+	} {
+		t.Run(fidelity.String(), func(t *testing.T) {
+			req := validRestoreRequest()
+			req.Fidelity = fidelity
+			req.LazyRestore = validLazyRestore()
+			resp, err := s.RestoreWorkload(context.Background(), req)
+			if resp != nil || apierror.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "fidelity") {
+				t.Errorf("RestoreWorkload() = (%v, %v), want InvalidArgument naming the fidelity", resp, err)
+			}
+		})
+	}
+}
+
+// validLazyRestore mirrors internal/ateworkervalidation/validation_test.go's
+// helper of the same name (a different package, so not shared directly): a
+// lazy_restore message that passes the generated validators, with shapes
+// (lengths, name patterns) that are real but values that are not (see that
+// file's validCapability/validCertDigest comment).
+func validLazyRestore() *ateworkerpb.LazyRestore {
+	return &ateworkerpb.LazyRestore{
+		SessionId:        "0123456789abcdef",
+		Capability:       bytes.Repeat([]byte{0x11}, 32),
+		SocketPath:       "/var/lib/ate/objectstore-read/read.sock",
+		ServerCertSha256: bytes.Repeat([]byte{0x22}, 32),
+		Files: map[string]*ateworkerpb.LazyFile{
+			"pages.img": {
+				DataObject:  "pages.img.zstd",
+				IndexObject: "pages.img.zidx",
+				IndexSha256: strings.Repeat("ab", 32),
+			},
+		},
+	}
+}
+
 // The requests below describe testActor and pass the generated validators, so
 // a test aimed at one of the hand checks that run after them (the runsc path,
 // the fidelity) sees that check's error rather than an unrelated rejection.

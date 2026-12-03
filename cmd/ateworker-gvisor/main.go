@@ -100,6 +100,19 @@ func flagsConfigPath() string {
 	return path
 }
 
+// checkpointGoferDefaultPath is where hack/build-checkpointgofer.sh places
+// the ate-checkpointgofer binary for ko's kodata convention to copy into the
+// image (that script's own doc comment; see also cmd/ate-checkpointgofer/
+// README.md's "Known deviations" section on why this is not the
+// /usr/local/bin path the design spec names).
+func checkpointGoferDefaultPath() string {
+	path := "ate-checkpointgofer"
+	if koDataPath := os.Getenv("KO_DATA_PATH"); koDataPath != "" {
+		path = filepath.Join(koDataPath, path)
+	}
+	return path
+}
+
 var (
 	podUID = pflag.String("pod-uid", "", "The UID of the current pod")
 	podIPs = pflag.String("pod-ips", "", "The comma-separated IPs of the current pod")
@@ -116,6 +129,9 @@ var (
 
 	otlpRelaySocket = pflag.String("otlp-relay-socket", nodepath.AteletOTLPSocketPath(),
 		"Unix socket of atelet's OTLP relay to export telemetry through, keeping it off the pod network. Empty, or absent at startup, exports directly to OTEL_EXPORTER_OTLP_ENDPOINT instead.")
+
+	checkpointGoferPathFlag = pflag.String("checkpoint-gofer-path", checkpointGoferDefaultPath(),
+		"Path to the ate-checkpointgofer binary this worker forks as a runsc sidecar for a lazy restore (RestoreWorkloadRequest.lazy_restore). Verified to exist and be executable before any lazy restore proceeds; unused, and never checked, by a restore that does not ask for lazy_restore.")
 )
 
 // minUsageSampleInterval is the floor of --usage-sample-interval, the same as
@@ -275,6 +291,7 @@ func do(ctx context.Context) error {
 		return err
 	}
 	ateworkerService := NewService(tunnel, actorLogger, *maxActors, flags, bootID, families)
+	ateworkerService.checkpointGoferPath = *checkpointGoferPathFlag
 	ateworkerService.throttleMemory = cgroup.PSIEnabled(defaultCgroupRoot)
 	if !ateworkerService.throttleMemory {
 		slog.WarnContext(ctx, "Kernel has no cgroup memory pressure (PSI), so sandboxes keep memory.max and an OOM kill in one can restart the worker")
@@ -440,6 +457,15 @@ type AteWorkerService struct {
 
 	// enableCoreTags indicates whether the host kernel supports core tagging.
 	enableCoreTags bool
+
+	// checkpointGoferPath is --checkpoint-gofer-path. Only consulted for a
+	// restore whose request sets lazy_restore.
+	checkpointGoferPath string
+	// lazyRunDir is where a lazy restore builds its pod-private per-actor
+	// directory (defaultLazyRunDir in production); a field, not only a
+	// constant, so tests can point it at a fixture tree (same reason
+	// cgroupRoot is a field).
+	lazyRunDir string
 }
 
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)
@@ -460,6 +486,7 @@ func NewService(tunnel *atunnel.Tunnel, actorLogger *actorlog.ActorLogger, maxAc
 		exitChecks:       make(chan struct{}, containerExitChecks),
 		bootID:           bootID,
 		enableCoreTags:   checkCoreTagsSupported(),
+		lazyRunDir:       defaultLazyRunDir,
 	}
 	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
 	return s
@@ -1122,6 +1149,16 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	if err := validateFidelity(req.GetFidelity()); err != nil {
 		return nil, err
 	}
+	// pages.img, and therefore lazy_restore, only exists for a MEMORY
+	// snapshot (fscheckpoint.go's filesystem checkpoint bundles, which every
+	// fidelity restores, never go through the checkpoint gofer). Fail closed
+	// (S7) rather than silently restoring in full, which atelet - the only
+	// caller that ever sets lazy_restore - never expects for any other
+	// fidelity.
+	if req.GetLazyRestore() != nil && req.GetFidelity() != ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		return nil, apierror.InvalidArgument("lazy restore requires fidelity %s, got %s",
+			ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, req.GetFidelity())
+	}
 	if err := validateRunscPath(req.GetActorUid(), req.GetActorDirs(), req.GetRunscPath()); err != nil {
 		return nil, err
 	}
@@ -1194,6 +1231,11 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		enableCoreTags: s.enableCoreTags,
 	}
 	var containersToDelete []string
+	// Declared here (rather than where it is set, further down) so the
+	// failure-cleanup defer immediately below, which runs for a failure at
+	// any later step, can always safely check it: nil until a lazy
+	// restore's setup actually succeeds.
+	var lazySetup *lazyRestoreSetup
 	defer func() {
 		if retErr != nil {
 			if hosted.memory.Killed() {
@@ -1213,6 +1255,17 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 			if err := s.unhostActor(cleanupCtx, req.GetActorUid()); err != nil {
 				slog.WarnContext(cleanupCtx, "Failed to clean up actor network after Restore failure", slog.Any("err", err))
 			}
+			if lazySetup != nil {
+				// The restore never reached a background page load to wait
+				// for, so there is nothing to log and no reason to delay
+				// cleanup: remove the marker and the whole directory now.
+				if err := lazySetup.removeMarker(); err != nil {
+					slog.WarnContext(cleanupCtx, "Failed to remove lazy restore marker after Restore failure", slog.Any("err", err))
+				}
+				if err := lazySetup.cleanup(); err != nil {
+					slog.WarnContext(cleanupCtx, "Failed to remove lazy restore directory after Restore failure", slog.Any("err", err))
+				}
+			}
 		}
 	}()
 	if err := s.borrow.Wait(ctx); err != nil {
@@ -1224,6 +1277,20 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		return nil, err
 	}
 	checkpointDir := req.GetActorDirs().GetRestoreDir()
+
+	// Lazy restore (spec section 5): set up the pod-private sidecar
+	// directory and gcs_opts.json marker before runsc is ever invoked, and
+	// have the "runsc restore" command (only) pick up the resulting
+	// environment. Gated on fidelity MEMORY above, which is the only
+	// fidelity cmdRestore (below) is ever called for.
+	if lazy := req.GetLazyRestore(); lazy != nil {
+		lazySetup, err = prepareLazyRestore(s.lazyRunDir, s.checkpointGoferPath, req.GetActorUid(), req.GetRunscPath(), checkpointDir, lazy)
+		if err != nil {
+			return nil, fmt.Errorf("while preparing lazy restore: %w", err)
+		}
+		rcmd.restoreEnv = lazySetup.restoreEnv
+	}
+
 	restoreArgs, err := fsRestoreArgs(checkpointDir, fidelity)
 	if err != nil {
 		return nil, err
@@ -1305,6 +1372,22 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		}
 	}
 
+	if lazySetup != nil {
+		// "As soon as runsc restore returns" (spec section 5): every `runsc
+		// restore` invocation for this request - the sandbox's above, and
+		// each application container's, all sharing the one checkpoint
+		// (see the comment on cmdRestore) - has now returned, so the marker
+		// has done its job for this restore. Removing it now, rather than
+		// waiting for the whole RPC (including the wakeup probe and ingress
+		// activation below) to return, keeps it from lingering any longer
+		// than it has to (nothing else is allowed to reuse checkpointDir
+		// before this RPC returns regardless: the actor lock is still
+		// held).
+		if err := lazySetup.removeMarker(); err != nil {
+			slog.WarnContext(ctx, "Failed to remove lazy restore marker", slog.String("actorUID", req.GetActorUid()), slog.Any("err", err))
+		}
+	}
+
 	// Block until every wakeup-probe-enabled container reports 200.
 	err = wakeupprobe.WaitAll(ctx, containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(req.GetActorUid())))
 	timing.wakeupProbe = lap(&tLast)
@@ -1316,7 +1399,14 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	if err != nil {
 		return nil, err
 	}
-	dropActorCheckpointCacheAsync(hosted.ctx, req.GetActorUid(), checkpointDir, req.GetPreserveRestoreDir(), func(waitCtx context.Context) error {
+	// A lazy restore is never kept as a local snapshot: its restore dir has
+	// no pages.img on disk (it was only ever read through the gofer's
+	// remote path), so a later restore that reused it directly - as
+	// PreserveRestoreDir asks for - would be missing pages.img entirely.
+	// Force it false regardless of what the request set (spec section 5:
+	// "Never keep a lazily restored dir as a local snapshot").
+	preserveRestoreDir := req.GetPreserveRestoreDir() && lazySetup == nil
+	dropActorCheckpointCacheAsync(hosted.ctx, req.GetActorUid(), checkpointDir, preserveRestoreDir, func(waitCtx context.Context) error {
 		if fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
 			if err := rcmd.cmdWaitRestore(waitCtx, ocispec.SandboxID); err != nil {
 				return err
@@ -1331,6 +1421,18 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		}
 		return nil
 	})
+	if lazySetup != nil {
+		// Independent of dropActorCheckpointCacheAsync's own wait above,
+		// which only blocks on `runsc wait -restore` when checkpoint.img/
+		// pages_meta.img actually need it (anyLinkedElsewhere) - a lazy
+		// restore may or may not, depending on whether atelet's snapshot
+		// cache happened to hard-link them, independently of pages.img
+		// having been loaded lazily. This one always waits, so the
+		// directory is always logged and cleaned up once background
+		// loading finishes, never left for a lazy restore that happened to
+		// take dropActorCheckpointCacheAsync's immediate-unlink path.
+		s.startLazyRestoreCleanup(hosted.ctx, req.GetActorUid(), rcmd, lazySetup)
+	}
 
 	s.actorLogger.EmitLifecycleLog(ctx, "Actor restored", attribution)
 	s.setSession(req.GetActorUid(), &workloadSession{rcmd: rcmd, containers: containerNames(containers)})
@@ -1338,6 +1440,34 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	s.watchSandbox(ctx, hosted, req.GetRunscPath(), req.GetActorDirs(), containers)
 
 	return &ateworkerpb.RestoreWorkloadResponse{WorkerEpoch: epoch}, nil
+}
+
+// startLazyRestoreCleanup waits for the lazy restore's background page
+// loading to finish, logs a structured line with its duration and the
+// gofer's stats JSON (if any - informational only, see
+// lazyRestoreSetup.readStats), then removes the lazy restore's whole
+// pod-private directory. Bounded by actorCtx (hosted.ctx), so it is
+// cancelled if the actor is replaced or unhosted first, the same lifetime
+// dropActorCheckpointCacheAsync's own background wait uses and for the same
+// reason: it must outlive this RPC.
+func (s *AteWorkerService) startLazyRestoreCleanup(actorCtx context.Context, actorUID string, rcmd *runsc, setup *lazyRestoreSetup) {
+	go func() {
+		start := time.Now()
+		waitErr := rcmd.cmdWaitRestore(actorCtx, ocispec.SandboxID)
+		attrs := []slog.Attr{slog.String("actorUID", actorUID), slog.Duration("duration", time.Since(start))}
+		if waitErr != nil {
+			slog.LogAttrs(actorCtx, slog.LevelWarn, "Lazy restore background page loading did not complete cleanly",
+				append(attrs, slog.Any("err", waitErr))...)
+		} else {
+			if stats, ok := setup.readStats(); ok {
+				attrs = append(attrs, slog.Any("goferStats", stats))
+			}
+			slog.LogAttrs(actorCtx, slog.LevelInfo, "Lazy restore background page loading finished", attrs...)
+		}
+		if err := setup.cleanup(); err != nil {
+			slog.WarnContext(actorCtx, "Failed to remove the lazy restore directory", slog.String("actorUID", actorUID), slog.Any("err", err))
+		}
+	}()
 }
 
 func (s *AteWorkerService) TerminateWorkload(ctx context.Context, req *ateworkerpb.TerminateWorkloadRequest) (*ateworkerpb.TerminateWorkloadResponse, error) {

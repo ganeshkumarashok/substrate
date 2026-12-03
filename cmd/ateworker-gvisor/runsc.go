@@ -48,6 +48,12 @@ type runsc struct {
 	flags *flagStore
 	// enableCoreTags enables Linux core scheduling tags (--enable-core-tags).
 	enableCoreTags bool
+	// restoreEnv, if set, is extra environment passed only to the "runsc
+	// restore" command (restoreCommand) - never to create, start,
+	// checkpoint, fscheckpoint, delete, kill, wait, or state. Set by
+	// RestoreWorkload only for a lazy restore (lazyRestoreSetup.restoreEnv);
+	// nil for every other restore, which is unchanged default behavior.
+	restoreEnv []string
 }
 
 // buildArgs constructs the runsc argument vector for command, appending
@@ -249,13 +255,34 @@ func (r *runsc) cmdRestore(ctx context.Context, out io.Writer, containerName, ch
 		return fmt.Errorf("while writing the OCI spec for %q: %w", containerName, err)
 	}
 
-	cmd := r.command(ctx, r.restoreArgs(containerName, checkpointPath))
+	cmd := r.restoreCommand(ctx, containerName, checkpointPath)
 	cmd.Stdout = out
 	cmd.Stderr = out
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("while running `runsc restore`: %w", err)
 	}
 	return nil
+}
+
+// restoreCommand is command, for the restore command's args, with
+// restoreEnv appended if set - the only place r.restoreEnv is ever
+// consulted, so it is the only runsc invocation a lazy restore's
+// environment ever reaches. Any pre-existing entries for the same two keys
+// are dropped first (as command already does for GOMAXPROCS), so there is
+// never an ambiguous duplicate in cmd.Env even if this process's own
+// environment somehow carried one.
+func (r *runsc) restoreCommand(ctx context.Context, containerName, checkpointPath string) *exec.Cmd {
+	cmd := r.command(ctx, r.restoreArgs(containerName, checkpointPath))
+	if len(r.restoreEnv) > 0 {
+		cmd.Env = append(slices.DeleteFunc(cmd.Env, isLazyRestoreEnvKey), r.restoreEnv...)
+	}
+	return cmd
+}
+
+// isLazyRestoreEnvKey reports whether e is (or purports to be) one of the
+// two environment variables a lazy restore sets.
+func isLazyRestoreEnvKey(e string) bool {
+	return strings.HasPrefix(e, gvisorSidecarBinariesDirEnv+"=") || strings.HasPrefix(e, ateLazyRestoreEnv+"=")
 }
 
 // cmdDelete deletes the containers in the given order with one runsc

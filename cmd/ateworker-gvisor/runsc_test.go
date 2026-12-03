@@ -404,6 +404,83 @@ func TestRestoreArgs(t *testing.T) {
 	}
 }
 
+// TestRestoreCommandDefaultUnchanged: a runsc with no restoreEnv set (every
+// restore that is not lazy) builds exactly the same *exec.Cmd through
+// restoreCommand as through command directly - the default-unchanged
+// requirement, pinned at the level restoreCommand actually operates.
+func TestRestoreCommandDefaultUnchanged(t *testing.T) {
+	r := &runsc{path: "/usr/bin/runsc", actorUID: "test-actor-123", actorDirs: testActorDirs, flags: mustFlagStore(t)}
+	checkpointDir := "/node/actors/test-actor-123/checkpoints/snap-1"
+
+	got := r.restoreCommand(context.Background(), "app", checkpointDir)
+	want := r.command(context.Background(), r.restoreArgs("app", checkpointDir))
+	if !slices.Equal(got.Args, want.Args) {
+		t.Errorf("restoreCommand args = %v, want %v", got.Args, want.Args)
+	}
+	if !slices.Equal(got.Env, want.Env) {
+		t.Errorf("restoreCommand env = %v, want %v (no restoreEnv set)", got.Env, want.Env)
+	}
+}
+
+// TestRestoreCommandCarriesRestoreEnv: restoreEnv reaches cmd.Env exactly
+// once each, with no ambiguous duplicate even when this process's own
+// environment already carries a stale value for one of the two keys.
+func TestRestoreCommandCarriesRestoreEnv(t *testing.T) {
+	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "/stale/leftover")
+	r := &runsc{
+		path: "/usr/bin/runsc", actorUID: "test-actor-123", actorDirs: testActorDirs, flags: mustFlagStore(t),
+		restoreEnv: []string{
+			"GVISOR_SIDECAR_BINARIES_DIR=/run/ate-lazy/test-actor-123/sidecars",
+			`ATE_LAZY_RESTORE={"v":1}`,
+		},
+	}
+	cmd := r.restoreCommand(context.Background(), "app", "/checkpoints/snap-1")
+
+	for _, want := range r.restoreEnv {
+		if n := countEnv(cmd.Env, want); n != 1 {
+			t.Errorf("cmd.Env has %d copies of %q, want 1 (env: %v)", n, want, cmd.Env)
+		}
+	}
+	if n := countEnvKey(cmd.Env, "GVISOR_SIDECAR_BINARIES_DIR"); n != 1 {
+		t.Errorf("cmd.Env has %d entries for GVISOR_SIDECAR_BINARIES_DIR, want 1 (env: %v)", n, cmd.Env)
+	}
+}
+
+// TestRestoreCommandNeverReachesOtherCommands: restoreEnv only ever affects
+// restoreCommand/cmdRestore - buildArgs-based commands for every other
+// subcommand get none of it, confirmed here by checking the plain command
+// path those other cmd* methods use is untouched by restoreEnv.
+func TestRestoreCommandNeverReachesOtherCommands(t *testing.T) {
+	r := &runsc{
+		path: "/usr/bin/runsc", actorUID: "test-actor-123", actorDirs: testActorDirs, flags: mustFlagStore(t),
+		restoreEnv: []string{"GVISOR_SIDECAR_BINARIES_DIR=/run/ate-lazy/test-actor-123/sidecars"},
+	}
+	other := r.command(context.Background(), r.buildArgs("start", "app"))
+	if countEnvKey(other.Env, "GVISOR_SIDECAR_BINARIES_DIR") != 0 {
+		t.Errorf("a non-restore command's env carries GVISOR_SIDECAR_BINARIES_DIR: %v", other.Env)
+	}
+}
+
+func countEnv(env []string, want string) int {
+	n := 0
+	for _, e := range env {
+		if e == want {
+			n++
+		}
+	}
+	return n
+}
+
+func countEnvKey(env []string, key string) int {
+	n := 0
+	for _, e := range env {
+		if strings.HasPrefix(e, key+"=") {
+			n++
+		}
+	}
+	return n
+}
+
 func TestRestoreWorkloadRejectsEmptyRestoreDir(t *testing.T) {
 	s := &AteWorkerService{
 		locks:    actorlock.New(),
