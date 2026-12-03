@@ -350,6 +350,23 @@ construction, config plumbing, close-on-reader-close, and, in
 `e2e_test.go`, a full round trip through the real `stateipc` wire protocol -
 without needing a real `pkg/lazysnapshot` session either.
 
+`remote_e2e_test.go` goes one step further: a real end-to-end test, through
+the real gVisor `stateipc`/`urpc` client, of remote mode with nothing
+substituted - the real `newRemoteFile`, a real TLS connection over a real
+Unix socket (an `httptest.Server` with its `Listener` swapped for one
+listening on that socket), and a real indexed object. Its `fakePluginServer`
+stands in for the real plugin's read server (`internal/objectstoreplugin`,
+a different Go module this one cannot import) with just enough of its HTTP
+surface - a ranged `GET` per object, a `DELETE` that ends the session, one
+capability that authorizes - for `lazysnapshot.HTTPFetcher` to accept it.
+`TestRemoteModeEndToEndThroughRealSockets` reads `pages.img` back whole and
+checks it byte for byte against the source, alongside the other two files
+served locally from `restore_dir` in the same restore, and checks the
+session's `DELETE` fired once the file closed.
+`TestRemoteModeEndToEndFailsClosedOnBadCapability` configures a capability
+the (fake) plugin never issued and checks `OpenRead` fails promptly over the
+wire (S7) rather than hanging or retrying forever.
+
 Note: today only `pages.img` is ever configured as a remote file (spec
 section 1: only `pages.img` is indexed), but nothing in `goferServer` or the
 seam assumes that - `remoteConfigFor` in `server.go` looks up any requested
