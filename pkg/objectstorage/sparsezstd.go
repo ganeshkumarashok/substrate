@@ -86,19 +86,33 @@ func writeSparseZstd(ctx context.Context, dst io.Writer, src *os.File, workers i
 }
 
 func writeSparseExtents(ctx context.Context, dst io.Writer, src *os.File, size int64, exts []extentRange, populated int64, workers int) (logical, dataBytes int64, err error) {
-	// magic + version in the clear (buffered: a couple of tiny writes).
+	if err := writeSparseHeader(dst); err != nil {
+		return 0, 0, err
+	}
+	zw := newParZstdChunk(dst, workers, parZstdChunkSize(populated))
+	return writeSparseBody(ctx, zw, src, size, exts, nil)
+}
+
+// writeSparseHeader writes the sparse format's magic + version, in the clear
+// (buffered: a couple of tiny writes), before the zstd stream begins.
+func writeSparseHeader(dst io.Writer) error {
 	bw := bufio.NewWriter(dst)
 	if _, err := bw.WriteString(sparseMagic); err != nil {
-		return 0, 0, err
+		return err
 	}
 	if err := binary.Write(bw, binary.LittleEndian, sparseVersion); err != nil {
-		return 0, 0, err
+		return err
 	}
-	if err := bw.Flush(); err != nil {
-		return 0, 0, err
-	}
+	return bw.Flush()
+}
 
-	zw := newParZstdChunk(dst, workers, parZstdChunkSize(populated))
+// writeSparseBody writes the sparse format's zstd stream (totalSize, then
+// each extent's off/len header and data, then the end sentinel) to zw, and
+// closes zw. onExtent, if not nil, is called once per extent, in order, with
+// its logical offset, length, and the stream offset of its first data byte
+// (see the sparse stream layout note on LayoutSparse in pkg/lazysnapshot);
+// it is purely an observer, so a nil one leaves the written bytes identical.
+func writeSparseBody(ctx context.Context, zw *parZstd, src *os.File, size int64, exts []extentRange, onExtent func(off, length, streamOff int64)) (logical, dataBytes int64, err error) {
 	cw := contextWriter{ctx: ctx, dst: zw}
 	// fail closes the encoder before returning err (Close flushes/frees state).
 	fail := func(e error) (int64, int64, error) {
@@ -109,12 +123,17 @@ func writeSparseExtents(ctx context.Context, dst io.Writer, src *os.File, size i
 		return fail(err)
 	}
 
+	streamOff := int64(8) // past the stream's leading totalSize:i64.
 	for _, e := range exts {
 		if err := binary.Write(cw, binary.LittleEndian, e.off); err != nil {
 			return fail(err)
 		}
 		if err := binary.Write(cw, binary.LittleEndian, e.length); err != nil {
 			return fail(err)
+		}
+		streamOff += 16
+		if onExtent != nil {
+			onExtent(e.off, e.length, streamOff)
 		}
 		if _, err := src.Seek(e.off, io.SeekStart); err != nil {
 			return fail(err)
@@ -124,6 +143,7 @@ func writeSparseExtents(ctx context.Context, dst io.Writer, src *os.File, size i
 		if cerr != nil {
 			return fail(fmt.Errorf("reading extent @%d+%d: %w", e.off, e.length, cerr))
 		}
+		streamOff += e.length
 	}
 	if err := binary.Write(cw, binary.LittleEndian, sparseEndOffset); err != nil {
 		return fail(err)

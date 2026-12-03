@@ -147,10 +147,18 @@ type parZstd struct {
 	buf      []byte
 	free     chan []byte
 	jobs     chan parZstdJob
-	ordered  chan chan []byte
+	ordered  chan chan parZstdFrame
 	done     chan struct{}
 	err      error
 	workerWG sync.WaitGroup
+
+	// observer, when set, is called with each frame's uncompressed chunk
+	// length and its compressed bytes (as written to dst, do not retain
+	// past the call), in the order frames are written (including the final
+	// partial chunk, from Close). It is how a lazy restore index's frame
+	// table (pkg/lazysnapshot) is built alongside the normal compressed
+	// output; nil costs this type nothing extra.
+	observer func(streamLen int, comp []byte)
 
 	// Inline mode (workers == 1) only.
 	inline bool
@@ -160,7 +168,15 @@ type parZstd struct {
 
 type parZstdJob struct {
 	buf []byte
-	out chan []byte
+	out chan parZstdFrame
+}
+
+// parZstdFrame is one compressed frame on its way to dst, carrying the
+// uncompressed length its chunk had so the observer can report it alongside
+// the compressed bytes actually written.
+type parZstdFrame struct {
+	data      []byte
+	streamLen int
 }
 
 // newParZstd starts the worker pool, capped at GOMAXPROCS (workers <= 0 asks for it).
@@ -171,6 +187,13 @@ func newParZstd(dst io.Writer, workers int) *parZstd {
 }
 
 func newParZstdChunk(dst io.Writer, workers int, chunk int64) *parZstd {
+	return newParZstdChunkObserved(dst, workers, chunk, nil)
+}
+
+// newParZstdChunkObserved is newParZstdChunk with an optional per-frame
+// observer (see parZstd.observer); every other constructor delegates here
+// with a nil observer so they cost nothing extra.
+func newParZstdChunkObserved(dst io.Writer, workers int, chunk int64, observer func(streamLen int, comp []byte)) *parZstd {
 	if workers <= 0 || workers > runtime.GOMAXPROCS(0) {
 		workers = runtime.GOMAXPROCS(0)
 	}
@@ -179,22 +202,24 @@ func newParZstdChunk(dst io.Writer, workers int, chunk int64) *parZstd {
 	}
 	if workers == 1 {
 		return &parZstd{
-			dst:     dst,
-			workers: 1,
-			chunk:   chunk,
-			inline:  true,
-			enc:     newChunkEncoderSized(chunk),
-			buf:     getChunkSized(chunk),
+			dst:      dst,
+			workers:  1,
+			chunk:    chunk,
+			inline:   true,
+			enc:      newChunkEncoderSized(chunk),
+			buf:      getChunkSized(chunk),
+			observer: observer,
 		}
 	}
 	p := &parZstd{
-		dst:     dst,
-		workers: workers,
-		chunk:   chunk,
-		free:    make(chan []byte, workers*parZstdQueue),
-		jobs:    make(chan parZstdJob, workers),
-		ordered: make(chan chan []byte, workers*parZstdQueue),
-		done:    make(chan struct{}),
+		dst:      dst,
+		workers:  workers,
+		chunk:    chunk,
+		free:     make(chan []byte, workers*parZstdQueue),
+		jobs:     make(chan parZstdJob, workers),
+		ordered:  make(chan chan parZstdFrame, workers*parZstdQueue),
+		done:     make(chan struct{}),
+		observer: observer,
 	}
 	for range workers * parZstdQueue {
 		p.free <- getChunkSized(chunk)
@@ -222,21 +247,26 @@ func (p *parZstd) worker() {
 		} else {
 			dst = make([]byte, 0, len(j.buf)+len(j.buf)/16)
 		}
-		j.out <- enc.EncodeAll(j.buf, dst)
+		streamLen := len(j.buf)
+		j.out <- parZstdFrame{data: enc.EncodeAll(j.buf, dst), streamLen: streamLen}
 		p.free <- j.buf[:0]
 	}
 }
 
 // writer drains the per-chunk result channels in dispatch order, so the frames land
-// in the same order the bytes arrived.
+// in the same order the bytes arrived, and reports each to the observer (if any) in
+// that same order before writing it.
 func (p *parZstd) writer() {
 	defer close(p.done)
 	for out := range p.ordered {
 		frame := <-out
 		if p.err == nil {
-			_, p.err = p.dst.Write(frame)
+			if p.observer != nil {
+				p.observer(frame.streamLen, frame.data)
+			}
+			_, p.err = p.dst.Write(frame.data)
 		}
-		putFrame(frame)
+		putFrame(frame.data)
 	}
 }
 
@@ -288,7 +318,7 @@ func (p *parZstd) flush() {
 		p.flushInline()
 		return
 	}
-	out := make(chan []byte, 1)
+	out := make(chan parZstdFrame, 1)
 	p.ordered <- out
 	p.jobs <- parZstdJob{buf: p.buf, out: out}
 	p.buf = <-p.free
@@ -312,6 +342,9 @@ func (p *parZstd) flushInline() {
 		}
 	}
 	out = p.enc.EncodeAll(p.buf, out[:0])
+	if p.observer != nil {
+		p.observer(len(p.buf), out)
+	}
 	_, p.err = p.dst.Write(out)
 	p.buf = p.buf[:0]
 }
