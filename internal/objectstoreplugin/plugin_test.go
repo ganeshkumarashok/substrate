@@ -73,6 +73,23 @@ func (s *memObjects) GetObject(_ context.Context, bucket, object string) (io.Rea
 	return io.NopCloser(bytes.NewReader(b)), nil
 }
 
+// GetObjectRange implements the local rangeGetter interface, so memObjects
+// stands in for a backend in tests that exercise OpenReadSession's
+// authorization probe (probeReadAccess) as well as ones that only use
+// GetObject/PutObject (FetchSnapshot, UploadSnapshot).
+func (s *memObjects) GetObjectRange(_ context.Context, bucket, object string, off, n int64) (io.ReadCloser, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.m[bucket+"/"+object]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s/%s", objectstorage.ErrObjectNotFound, bucket, object)
+	}
+	if off < 0 || n < 0 || off+n > int64(len(b)) {
+		return nil, fmt.Errorf("range [%d,%d) out of bounds for %d-byte object %s/%s", off, off+n, len(b), bucket, object)
+	}
+	return io.NopCloser(bytes.NewReader(b[off : off+n])), nil
+}
+
 func (s *memObjects) List(_ context.Context, bucket, prefix string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

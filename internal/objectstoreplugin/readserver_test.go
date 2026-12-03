@@ -358,11 +358,14 @@ func TestReadServerRangeValidation(t *testing.T) {
 func TestReadServerConcurrencyCap(t *testing.T) {
 	backend := newFakeRangeBackend()
 	backend.put(testBucket, testPrefix+"/pages.img.zstd", bytes.Repeat([]byte{1}, 1024))
-	backend.gate = make(chan struct{})
 	h := startReadServerHarness(t, backend)
+	id, bearer := h.openSession(t, "pages.img.zstd")
+	// Gate only the GETs below, not OpenReadSession's own authorization probe
+	// (probeReadAccess), which also calls GetObjectRange and would otherwise
+	// block forever waiting for a gate nothing closes until after it returns.
+	backend.gate = make(chan struct{})
 	// The table's default per-session concurrency is 32; hold that many in
 	// flight to prove the (33rd) is refused with 503, then release them.
-	id, bearer := h.openSession(t, "pages.img.zstd")
 
 	results := make(chan int, sessionConcurrency+1)
 	var wg sync.WaitGroup

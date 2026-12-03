@@ -16,7 +16,9 @@ package objectstoreplugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"strings"
@@ -39,8 +41,21 @@ import (
 // path (p.begin, tr.do), which is where the real check happens — the
 // exchange's verifier and actorauthz.Authorizer refuse an actor's own token,
 // so actor code can never obtain a session for its own snapshot (see
-// actorauthz.Authorize). No object is actually read here: the forced op is a
-// no-op whose only purpose is to make tr.do perform that exchange.
+// actorauthz.Authorize). That alone proves only the JWT's shape, not that
+// snapshot_uri is one the actor may read: FetchSnapshot's authorization is
+// real because tr.do wraps a genuine per-object fetch against snapshot_uri,
+// so a request outside the actor's downscoped credential is refused by
+// storage itself, synchronously, as part of the RPC (grants are enforced by
+// the backend-issued credential, not re-derived locally — see
+// actorscope.FromActor and exchangeclient.Source.Client). The forced op here
+// does the same thing with the cheapest possible real request: a 1-byte
+// range read of the first requested object (probeReadAccess), through the
+// exact mechanism (rangeGetter) every later read on this session uses. A
+// snapshot_uri the actor's credential does not cover is refused here with
+// PermissionDenied, the same as a real FetchSnapshot of it, instead of
+// silently opening a session that no read on the read server could ever use —
+// and that would otherwise sit in the plugin's global, un-partitioned session
+// table for up to its full TTL (S6).
 func (p *NodePlugin) OpenReadSession(ctx context.Context, req *objectstore.OpenReadSessionRequest) (*objectstore.OpenReadSessionResponse, error) {
 	if p.readSocketPath == "" {
 		return nil, status.Error(codes.Unimplemented, "this plugin does not serve lazy-restore read sessions (--read-socket is not set)")
@@ -56,15 +71,17 @@ func (p *NodePlugin) OpenReadSession(ctx context.Context, req *objectstore.OpenR
 	if err := validateReadObjects(objects); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-
-	tr := p.begin(req.GetActorJwt())
-	if err := tr.do(ctx, func(objectstorage.ObjectStorage, *objectstorage.Uploader) error { return nil }); err != nil {
-		return nil, toStatus(err)
-	}
-
 	bucket, keys, err := resolveObjectKeys(uri, objects)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	tr := p.begin(req.GetActorJwt())
+	probeKey := keys[objects[0]]
+	if err := tr.do(ctx, func(client objectstorage.ObjectStorage, _ *objectstorage.Uploader) error {
+		return probeReadAccess(ctx, client, bucket, probeKey)
+	}); err != nil {
+		return nil, toStatus(err)
 	}
 
 	ttl := clampTTL(req.GetTtlSeconds())
@@ -87,10 +104,13 @@ func (p *NodePlugin) OpenReadSession(ctx context.Context, req *objectstore.OpenR
 	}, nil
 }
 
-// CloseReadSession ends a session before its TTL. Closing an unknown or
-// already-closed session succeeds: it runs over this plugin's own node
-// socket, which only atelet reaches, so no capability is required here (the
-// read server's DELETE route, reachable by any worker pod, does require one).
+// CloseReadSession marks a session for closure before its TTL, after a short
+// grace period (spec 3.2: "idle timeout 60 s after DELETE") so a read already
+// in flight on the read server is not refused (sessionTable.closeLocked).
+// Closing an unknown or already-closed session succeeds: it runs over this
+// plugin's own node socket, which only atelet reaches, so no capability is
+// required here (the read server's DELETE route, reachable by any worker pod,
+// does require one).
 func (p *NodePlugin) CloseReadSession(ctx context.Context, req *objectstore.CloseReadSessionRequest) (*objectstore.CloseReadSessionResponse, error) {
 	if id := req.GetSessionId(); id != "" {
 		p.sessions.closeByID(id)
@@ -173,6 +193,32 @@ func resolveObjectKeys(uri resources.SnapshotURI, objects []string) (bucket stri
 		keys[name] = key
 	}
 	return bucket, keys, nil
+}
+
+// probeReadAccess issues the smallest possible real read against one object
+// through client: a 1-byte range at offset 0, via the same rangeGetter every
+// later read on this session uses (readserver.go's fetchRange). It exists
+// only to make the backend's real authorization decision surface here,
+// synchronously: a client scoped to prefixes that do not cover object answers
+// with a permission error exactly as a real fetch would (S6, S7). A backend
+// that does not implement rangeGetter at all fails the session the same way
+// a real read on it later would, instead of succeeding now and failing every
+// read later.
+func probeReadAccess(ctx context.Context, client objectstorage.ObjectStorage, bucket, object string) error {
+	rg, ok := client.(rangeGetter)
+	if !ok {
+		return errBackendUnsupported
+	}
+	rc, err := rg.GetObjectRange(ctx, bucket, object, 0, 1)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	var b [1]byte
+	if _, err := io.ReadFull(rc, b[:]); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("while probing read access to %s/%s: %w", bucket, object, err)
+	}
+	return nil
 }
 
 // splitObjectURI splits a <scheme>://<bucket>/<object> URI, as resources

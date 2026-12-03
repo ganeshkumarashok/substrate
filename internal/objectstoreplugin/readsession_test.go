@@ -16,10 +16,17 @@ package objectstoreplugin
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"google.golang.org/api/googleapi"
+
 	"go.ate.dev/substrate/api/objectstore/v1"
+	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/pkg/objectstorage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -48,6 +55,58 @@ func backendOf(creds Credentials) *memObjects {
 	return newMemObjects()
 }
 
+// putSnapshotObject stores a small payload at the object name resolves to
+// under rawURI, so a test backend has something real for OpenReadSession's
+// authorization probe (probeReadAccess) to find: without this, OpenReadSession
+// now fails the same way FetchSnapshot would for a file that does not exist.
+func putSnapshotObject(t *testing.T, backend *memObjects, rawURI, name string) {
+	t.Helper()
+	uri, err := resources.ParseSnapshotURI(rawURI)
+	if err != nil {
+		t.Fatalf("ParseSnapshotURI(%q): %v", rawURI, err)
+	}
+	bucket, keys, err := resolveObjectKeys(uri, []string{name})
+	if err != nil {
+		t.Fatalf("resolveObjectKeys(%q, %q): %v", rawURI, name, err)
+	}
+	if err := backend.PutObject(context.Background(), bucket, keys[name], strings.NewReader("lazy-restore test payload")); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+}
+
+// scopedObjects wraps a backend and answers 403 to a GetObjectRange on any
+// object outside allowedPrefix, modeling a GCS/S3 token downscoped to the
+// actor's own prefix (design doc §7.2: "GCS tokens are downscoped to exactly
+// these prefixes"). This is the one call OpenReadSession's authorization
+// probe makes (probeReadAccess), and the exact mechanism FetchSnapshot's own
+// real download relies on for its authorization.
+type scopedObjects struct {
+	*memObjects
+	allowedPrefix string
+}
+
+func (s *scopedObjects) GetObjectRange(ctx context.Context, bucket, object string, off, n int64) (io.ReadCloser, error) {
+	if !strings.HasPrefix(object, s.allowedPrefix) {
+		return nil, &googleapi.Error{Code: http.StatusForbidden, Message: "forbidden: outside the actor's granted prefix"}
+	}
+	return s.memObjects.GetObjectRange(ctx, bucket, object, off, n)
+}
+
+// scopedCredentials hands out a client scoped to one actor's own prefix,
+// regardless of which snapshot_uri a request names: this is what the real
+// exchange and GCS downscoping do (the actor's JWT determines the grants,
+// derived by actorscope.FromActor, never the request's snapshot_uri), so a
+// request for a snapshot_uri outside that prefix must be refused the same
+// way a real downscoped token would be.
+type scopedCredentials struct {
+	backend       *memObjects
+	allowedPrefix string
+}
+
+func (c *scopedCredentials) Client(context.Context, string, bool) (objectstorage.ObjectStorage, error) {
+	return &scopedObjects{memObjects: c.backend, allowedPrefix: c.allowedPrefix}, nil
+}
+
 func TestOpenReadSessionDisabledWithoutReadServer(t *testing.T) {
 	p, err := NewNodePlugin(newMemObjects(), t.TempDir(), objectstorage.DefaultUploadMemory)
 	if err != nil {
@@ -64,6 +123,7 @@ func TestOpenReadSessionDisabledWithoutReadServer(t *testing.T) {
 func TestOpenReadSessionAuthorizesLikeFetchSnapshot(t *testing.T) {
 	creds := &fakeCredentials{backend: newMemObjects()}
 	p := newReadSessionPlugin(t, creds, t.TempDir())
+	putSnapshotObject(t, creds.backend, testURI, "pages.img.zstd")
 
 	resp, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
 		SnapshotUri: testURI, Objects: []string{"pages.img.zstd", "pages.img.zidx"}, ActorJwt: "jwt",
@@ -184,6 +244,7 @@ func TestClampTTLDefaultAndMax(t *testing.T) {
 func TestOpenReadSessionRespectsGlobalSessionCap(t *testing.T) {
 	creds := &fakeCredentials{backend: newMemObjects()}
 	p := newReadSessionPlugin(t, creds, t.TempDir())
+	putSnapshotObject(t, creds.backend, testURI, "pages.img.zstd")
 	p.sessions.maxSessions = 1 // keep this test fast; the real cap is covered at the table level
 
 	if _, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
@@ -202,6 +263,7 @@ func TestOpenReadSessionRespectsGlobalSessionCap(t *testing.T) {
 func TestRunSessionSweeperDropsExpiredSessions(t *testing.T) {
 	creds := &fakeCredentials{backend: newMemObjects()}
 	p := newReadSessionPlugin(t, creds, t.TempDir())
+	putSnapshotObject(t, creds.backend, testURI, "pages.img.zstd")
 	resp, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
 		SnapshotUri: testURI, Objects: []string{"pages.img.zstd"}, ActorJwt: "jwt", TtlSeconds: 1,
 	})
@@ -244,6 +306,7 @@ func TestRunSessionSweeperDropsExpiredSessions(t *testing.T) {
 func TestCloseReadSessionEndsTheSessionWithoutACapability(t *testing.T) {
 	creds := &fakeCredentials{backend: newMemObjects()}
 	p := newReadSessionPlugin(t, creds, t.TempDir())
+	putSnapshotObject(t, creds.backend, testURI, "pages.img.zstd")
 	resp, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
 		SnapshotUri: testURI, Objects: []string{"pages.img.zstd"}, ActorJwt: "jwt",
 	})
@@ -267,3 +330,78 @@ func TestCloseReadSessionEndsTheSessionWithoutACapability(t *testing.T) {
 		t.Errorf("CloseReadSession with no session_id: %v", err)
 	}
 }
+
+// TestOpenReadSessionRefusesASnapshotURIOutsideTheActorsGrants is the
+// regression test for the gap in OpenReadSession's authorization: before
+// probeReadAccess, the forced op never touched snapshot_uri at all, so any
+// validly authenticated worker-for-actor JWT could open a session against a
+// snapshot_uri its actor has no claim to. scopedCredentials models a real
+// downscoped GCS/S3 token (design doc §7.2): it serves the actor's own prefix
+// and refuses everything else, the same way storage would refuse
+// FetchSnapshot's real download of a foreign snapshot.
+func TestOpenReadSessionRefusesASnapshotURIOutsideTheActorsGrants(t *testing.T) {
+	backend := newMemObjects()
+	foreignURI := "gs://" + testBucket + "/root/atespaces/team-a/actors/someone-elses-uid/snapshots/snap1"
+	// The foreign snapshot is real and fetchable in principle: only the
+	// actor's credential does not cover it. If the object were simply
+	// missing, OpenReadSession would correctly refuse for an unrelated
+	// reason (NotFound), and this test would not be isolating the
+	// authorization gap it exists to catch.
+	putSnapshotObject(t, backend, foreignURI, "pages.img.zstd")
+
+	creds := &scopedCredentials{backend: backend, allowedPrefix: testPrefix + "/"}
+	p := newReadSessionPlugin(t, creds, t.TempDir())
+
+	_, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
+		SnapshotUri: foreignURI, Objects: []string{"pages.img.zstd"}, ActorJwt: "jwt",
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("OpenReadSession(snapshot_uri outside the actor's grants) = %v, want PermissionDenied", err)
+	}
+	p.sessions.mu.Lock()
+	n := len(p.sessions.byID)
+	p.sessions.mu.Unlock()
+	if n != 0 {
+		t.Errorf("open sessions after a refused OpenReadSession = %d, want 0: a refused request must not consume the session table", n)
+	}
+}
+
+// TestOpenReadSessionCannotExhaustTheSessionTableWithForeignSnapshots
+// reproduces F1's reported denial of service directly: a caller with one
+// valid worker-for-actor JWT, repeatedly naming snapshot_uris it has no claim
+// to, must never be able to fill the plugin's global session table (S6), and
+// a legitimate request for the actor's own snapshot must still succeed
+// afterward.
+func TestOpenReadSessionCannotExhaustTheSessionTableWithForeignSnapshots(t *testing.T) {
+	backend := newMemObjects()
+	creds := &scopedCredentials{backend: backend, allowedPrefix: testPrefix + "/"}
+	p := newReadSessionPlugin(t, creds, t.TempDir())
+	p.sessions.maxSessions = 3 // small enough that exhaustion would be quick if it were possible
+
+	for i := 0; i < 5; i++ {
+		foreignURI := fmt.Sprintf("gs://%s/root/atespaces/team-a/actors/foreign-uid-%d/snapshots/snap1", testBucket, i)
+		putSnapshotObject(t, backend, foreignURI, "pages.img.zstd")
+		_, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
+			SnapshotUri: foreignURI, Objects: []string{"pages.img.zstd"}, ActorJwt: "jwt",
+		})
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("OpenReadSession(foreign snapshot #%d) = %v, want PermissionDenied", i, err)
+		}
+	}
+	p.sessions.mu.Lock()
+	n := len(p.sessions.byID)
+	p.sessions.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("open sessions after 5 refused foreign OpenReadSession calls = %d, want 0", n)
+	}
+
+	// The actor's own snapshot still gets a session: refusing foreign URIs
+	// must not also break the legitimate path.
+	putSnapshotObject(t, backend, testURI, "pages.img.zstd")
+	if _, err := p.OpenReadSession(t.Context(), &objectstore.OpenReadSessionRequest{
+		SnapshotUri: testURI, Objects: []string{"pages.img.zstd"}, ActorJwt: "jwt",
+	}); err != nil {
+		t.Fatalf("OpenReadSession(own snapshot) after refused foreign attempts = %v", err)
+	}
+}
+
