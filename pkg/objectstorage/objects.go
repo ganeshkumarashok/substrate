@@ -499,9 +499,18 @@ func decodeContent(out io.Writer, src io.Reader) (decodeContentResult, error) {
 // exact). dst must be a regular file opened for writing.
 func copyZstdSparse(dst *os.File, src io.Reader) (size int64, written int64, err error) {
 	// Start from an empty file so the holes we skip can't expose pre-existing bytes:
-	// this writes out only the non-zero chunks, it does not overlay onto dst.
-	if err := dst.Truncate(0); err != nil {
-		return 0, 0, fmt.Errorf("truncating dst: %w", err)
+	// this writes out only the non-zero chunks, it does not overlay onto dst. Skip the
+	// truncate when dst is already empty: on ext4 a truncate to zero arms
+	// auto_da_alloc's flush-on-close, so the caller's Close would block until the
+	// whole image is written back to disk.
+	fi, err := dst.Stat()
+	if err != nil {
+		return 0, 0, fmt.Errorf("stat dst: %w", err)
+	}
+	if fi.Size() > 0 {
+		if err := dst.Truncate(0); err != nil {
+			return 0, 0, fmt.Errorf("truncating dst: %w", err)
+		}
 	}
 	// 64KiB blocks: a multiple of the 4KiB fs block (so skipped runs align to whole
 	// hole-able blocks) while keeping the zero-scan + WriteAt syscall count modest.

@@ -247,9 +247,21 @@ func rewind(f *os.File) error {
 
 // truncate empties a download's destination, so a retry does not append to
 // whatever a refused attempt wrote.
+//
+// It leaves an already-empty file alone. Truncating to zero is not free on ext4
+// even when the file is empty: it arms auto_da_alloc's flush-on-close, so the
+// Close after the download blocks until every page written since is on disk. For
+// a multi-GiB memory image that is seconds on the restore critical path (4.2s for
+// 4 GiB on a local NVMe disk), and the destination is always freshly created.
 func truncate(f *os.File) error {
-	if err := f.Truncate(0); err != nil {
+	fi, err := f.Stat()
+	if err != nil {
 		return err
+	}
+	if fi.Size() > 0 {
+		if err := f.Truncate(0); err != nil {
+			return err
+		}
 	}
 	return rewind(f)
 }
