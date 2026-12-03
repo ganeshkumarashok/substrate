@@ -53,9 +53,41 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+// testAfterHarden and testAfterConfigRead are test-only instrumentation
+// seams, in the same spirit as newRemoteFile in remote.go: no-ops in
+// production, overridden only by a disposable helper subprocess in
+// main_test.go (see TestHelperProcessRun) so that tests can observe run()'s
+// internal sequencing - specifically, that hardenSelf has already taken
+// effect and that ATE_LAZY_RESTORE has already been unset - without adding
+// any permanent instrumentation to the hot path.
+var (
+	testAfterHarden     = func() {}
+	testAfterConfigRead = func() {}
+)
+
 // run contains main's logic as a function returning an exit code, so tests
-// can exercise argv/config handling without calling os.Exit.
+// can exercise argv/config/hardening handling without calling os.Exit.
+//
+// hardenSelf is deliberately the first thing run does (S1, S8; see its own
+// doc comment and F2 in the worktree's review history): it has no dependency
+// on argv, on fd 4's untrusted content, or on the capability in
+// ATE_LAZY_RESTORE, and every one of those is handled after it specifically
+// so that none of them can ever execute during the window before this
+// process is hardened. Moving any of parseArgv/discardFD/config-reading
+// ahead of hardenSelf again would silently reopen that window; see
+// TestRunHardensBeforeAnythingElse in main_test.go, which fails without this
+// ordering.
 func run(args []string) int {
+	if err := hardenSelf(); err != nil {
+		// No logger exists yet (it needs gflags.logFD, from argv, which this
+		// process deliberately has not parsed yet - see above), so this one
+		// failure mode is reported to stderr directly rather than through
+		// the normal logging path.
+		fmt.Fprintf(os.Stderr, "ate-checkpointgofer: hardening: %v\n", err)
+		return 1
+	}
+	testAfterHarden()
+
 	gflags, cflags, err := parseArgv(args)
 	// The logger is set up before anything else that can fail, so every
 	// subsequent failure (however fatal) is still reported somewhere other
@@ -66,7 +98,12 @@ func run(args []string) int {
 		return 1
 	}
 
-	logger.Printf("ate-checkpointgofer %s starting (gvisor %s)", version, gvisorModuleVersion())
+	logger.Printf("ate-checkpointgofer %s starting (gvisor %s, release %s)", version, gvisorModuleVersion(), gvisorRelease)
+
+	if err := checkGVisorRelease(os.Getenv(enforceReleaseEnvVar), logger); err != nil {
+		logger.Printf("%v", err)
+		return 1
+	}
 
 	if err := discardFD(cflags.gcsOptsFD); err != nil {
 		logger.Printf("reading gcs-opts fd %d: %v", cflags.gcsOptsFD, err)
@@ -77,13 +114,9 @@ func run(args []string) int {
 	os.Unsetenv(configEnvVar)
 	cfg, err := parseConfig(rawCfg)
 	rawCfg = "" // best-effort: drop our only reference to the decoded JSON string.
+	testAfterConfigRead()
 	if err != nil {
 		logger.Printf("config: %v", err)
-		return 1
-	}
-
-	if err := hardenSelf(); err != nil {
-		logger.Printf("hardening: %v", err)
 		return 1
 	}
 
@@ -161,6 +194,14 @@ func discardFD(fd int) error {
 // privileges, cannot gain any through a future exec it never performs), and
 // non-dumpable (so a core dump or /proc/<pid>/mem read by another process in
 // the same pid/user namespace cannot recover the capability from memory).
+//
+// Callers must run this before doing anything else - in particular, before
+// argv is parsed, before fd 4 is drained, and before ATE_LAZY_RESTORE (which
+// embeds the capability) is ever read from the environment - since the
+// non-dumpable state is what makes that capability unrecoverable from this
+// process's memory by another same-uid process; every instruction that runs
+// before hardenSelf is called is, by definition, outside that protection.
+// See run() in main.go, which calls this as its first statement.
 func hardenSelf() error {
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", err)
