@@ -167,7 +167,13 @@ type UploadSnapshotRequest struct {
 	// Full local path of the directory the files are read from.
 	LocalPath string `protobuf:"bytes,3,opt,name=local_path,json=localPath,proto3" json:"local_path,omitempty"`
 	// Base names of the files to upload. Required.
-	Files         []string `protobuf:"bytes,4,rep,name=files,proto3" json:"files,omitempty"`
+	Files []string `protobuf:"bytes,4,rep,name=files,proto3" json:"files,omitempty"`
+	// Base names, a subset of files, to also build a random-access index for:
+	// the plugin writes <file>.zidx next to <file>.zstd, reporting its content
+	// SHA-256 in UploadSnapshotResponse.index_sha256. Used for lazy restore's
+	// pages.img. A plugin that does not support indexing ignores this field;
+	// the caller then has no index and restores that file in full.
+	IndexFiles    []string `protobuf:"bytes,5,rep,name=index_files,json=indexFiles,proto3" json:"index_files,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -230,8 +236,21 @@ func (x *UploadSnapshotRequest) GetFiles() []string {
 	return nil
 }
 
+func (x *UploadSnapshotRequest) GetIndexFiles() []string {
+	if x != nil {
+		return x.IndexFiles
+	}
+	return nil
+}
+
 type UploadSnapshotResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SHA-256 of the <file>.zidx object written for each name in
+	// UploadSnapshotRequest.index_files that this plugin supports, keyed by
+	// that base name. A caller stores it in the snapshot's manifest: it is the
+	// only way a reader can trust an index it later fetches from shared
+	// storage.
+	IndexSha256   map[string][]byte `protobuf:"bytes,1,rep,name=index_sha256,json=indexSha256,proto3" json:"index_sha256,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -266,6 +285,259 @@ func (*UploadSnapshotResponse) Descriptor() ([]byte, []int) {
 	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{3}
 }
 
+func (x *UploadSnapshotResponse) GetIndexSha256() map[string][]byte {
+	if x != nil {
+		return x.IndexSha256
+	}
+	return nil
+}
+
+// OpenReadSessionRequest asks the plugin to authorize random-access reads of a
+// snapshot's data objects and return a capability for them.
+type OpenReadSessionRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The snapshot to read, e.g. gs://<bucket>/<prefix>.
+	SnapshotUri string `protobuf:"bytes,1,opt,name=snapshot_uri,json=snapshotUri,proto3" json:"snapshot_uri,omitempty"`
+	// Object names the session may read, e.g. "pages.img.zstd" and
+	// "pages.img.zidx". Each must end in ".zstd" or ".zidx" and be a plain file
+	// name in the checkpoint directory or its "fs" or "rootfs" subdirectory, as
+	// FetchSnapshot requires of files. A read naming any other object is
+	// refused. Required.
+	Objects []string `protobuf:"bytes,2,rep,name=objects,proto3" json:"objects,omitempty"`
+	// The JWT of the actor that owns the snapshot, checked exactly as
+	// FetchSnapshot checks it: a worker-for-actor token minted for the node
+	// hosting the actor, with read access to snapshot_uri. A plugin without
+	// per-actor authorization ignores it.
+	ActorJwt string `protobuf:"bytes,3,opt,name=actor_jwt,json=actorJwt,proto3" json:"actor_jwt,omitempty"`
+	// How long the session may stay open, from a default of 15 minutes up to a
+	// maximum of 30; zero takes the default, and a value past the maximum is
+	// clamped to it. The session also closes earlier, on CloseReadSession, on
+	// its own idle timeout, or at restore failure.
+	TtlSeconds    int64 `protobuf:"varint,4,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OpenReadSessionRequest) Reset() {
+	*x = OpenReadSessionRequest{}
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OpenReadSessionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OpenReadSessionRequest) ProtoMessage() {}
+
+func (x *OpenReadSessionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OpenReadSessionRequest.ProtoReflect.Descriptor instead.
+func (*OpenReadSessionRequest) Descriptor() ([]byte, []int) {
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *OpenReadSessionRequest) GetSnapshotUri() string {
+	if x != nil {
+		return x.SnapshotUri
+	}
+	return ""
+}
+
+func (x *OpenReadSessionRequest) GetObjects() []string {
+	if x != nil {
+		return x.Objects
+	}
+	return nil
+}
+
+func (x *OpenReadSessionRequest) GetActorJwt() string {
+	if x != nil {
+		return x.ActorJwt
+	}
+	return ""
+}
+
+func (x *OpenReadSessionRequest) GetTtlSeconds() int64 {
+	if x != nil {
+		return x.TtlSeconds
+	}
+	return 0
+}
+
+// OpenReadSessionResponse carries a read session's capability and how to
+// reach the plugin's read server.
+type OpenReadSessionResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Identifies the session on the read server. Not secret by itself: every
+	// read also carries capability, below.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// A single-use, 256-bit secret the holder presents on every read and on
+	// CloseReadSession, as a bearer credential over the pinned TLS channel
+	// below. The plugin never logs it, never writes it to disk and stores only
+	// its SHA-256, so this is the only time it is readable.
+	Capability []byte `protobuf:"bytes,2,opt,name=capability,proto3" json:"capability,omitempty"`
+	// Unix socket of the plugin's read server, under the directory atelet and
+	// worker pods share, e.g. /var/lib/ate/objectstore-read/read.sock.
+	SocketPath string `protobuf:"bytes,3,opt,name=socket_path,json=socketPath,proto3" json:"socket_path,omitempty"`
+	// SHA-256 of the read server's current TLS leaf certificate (DER), which
+	// changes every plugin restart. The reader pins it instead of validating a
+	// chain, since the certificate is self-signed and ephemeral.
+	ServerCertSha256 []byte `protobuf:"bytes,4,opt,name=server_cert_sha256,json=serverCertSha256,proto3" json:"server_cert_sha256,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *OpenReadSessionResponse) Reset() {
+	*x = OpenReadSessionResponse{}
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OpenReadSessionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OpenReadSessionResponse) ProtoMessage() {}
+
+func (x *OpenReadSessionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OpenReadSessionResponse.ProtoReflect.Descriptor instead.
+func (*OpenReadSessionResponse) Descriptor() ([]byte, []int) {
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *OpenReadSessionResponse) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *OpenReadSessionResponse) GetCapability() []byte {
+	if x != nil {
+		return x.Capability
+	}
+	return nil
+}
+
+func (x *OpenReadSessionResponse) GetSocketPath() string {
+	if x != nil {
+		return x.SocketPath
+	}
+	return ""
+}
+
+func (x *OpenReadSessionResponse) GetServerCertSha256() []byte {
+	if x != nil {
+		return x.ServerCertSha256
+	}
+	return nil
+}
+
+// CloseReadSessionRequest names the session to close.
+type CloseReadSessionRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseReadSessionRequest) Reset() {
+	*x = CloseReadSessionRequest{}
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseReadSessionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseReadSessionRequest) ProtoMessage() {}
+
+func (x *CloseReadSessionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseReadSessionRequest.ProtoReflect.Descriptor instead.
+func (*CloseReadSessionRequest) Descriptor() ([]byte, []int) {
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *CloseReadSessionRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+type CloseReadSessionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseReadSessionResponse) Reset() {
+	*x = CloseReadSessionResponse{}
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseReadSessionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseReadSessionResponse) ProtoMessage() {}
+
+func (x *CloseReadSessionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseReadSessionResponse.ProtoReflect.Descriptor instead.
+func (*CloseReadSessionResponse) Descriptor() ([]byte, []int) {
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{7}
+}
+
 // CleanupSnapshotRequest names the snapshots to delete.
 type CleanupSnapshotRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -279,7 +551,7 @@ type CleanupSnapshotRequest struct {
 
 func (x *CleanupSnapshotRequest) Reset() {
 	*x = CleanupSnapshotRequest{}
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[4]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -291,7 +563,7 @@ func (x *CleanupSnapshotRequest) String() string {
 func (*CleanupSnapshotRequest) ProtoMessage() {}
 
 func (x *CleanupSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[4]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -304,7 +576,7 @@ func (x *CleanupSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CleanupSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*CleanupSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{4}
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CleanupSnapshotRequest) GetSnapshotUri() string {
@@ -322,7 +594,7 @@ type CleanupSnapshotResponse struct {
 
 func (x *CleanupSnapshotResponse) Reset() {
 	*x = CleanupSnapshotResponse{}
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[5]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -334,7 +606,7 @@ func (x *CleanupSnapshotResponse) String() string {
 func (*CleanupSnapshotResponse) ProtoMessage() {}
 
 func (x *CleanupSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[5]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -347,7 +619,7 @@ func (x *CleanupSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CleanupSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*CleanupSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{5}
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{9}
 }
 
 // CopySnapshotRequest names the source and destination snapshots.
@@ -363,7 +635,7 @@ type CopySnapshotRequest struct {
 
 func (x *CopySnapshotRequest) Reset() {
 	*x = CopySnapshotRequest{}
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[6]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -375,7 +647,7 @@ func (x *CopySnapshotRequest) String() string {
 func (*CopySnapshotRequest) ProtoMessage() {}
 
 func (x *CopySnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[6]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -388,7 +660,7 @@ func (x *CopySnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CopySnapshotRequest.ProtoReflect.Descriptor instead.
 func (*CopySnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{6}
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *CopySnapshotRequest) GetSrcUri() string {
@@ -413,7 +685,7 @@ type CopySnapshotResponse struct {
 
 func (x *CopySnapshotResponse) Reset() {
 	*x = CopySnapshotResponse{}
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[7]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -425,7 +697,7 @@ func (x *CopySnapshotResponse) String() string {
 func (*CopySnapshotResponse) ProtoMessage() {}
 
 func (x *CopySnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[7]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -438,7 +710,7 @@ func (x *CopySnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CopySnapshotResponse.ProtoReflect.Descriptor instead.
 func (*CopySnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{7}
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{11}
 }
 
 // FetchAssetRequest asks the plugin to fetch one content-addressed asset.
@@ -466,7 +738,7 @@ type FetchAssetRequest struct {
 
 func (x *FetchAssetRequest) Reset() {
 	*x = FetchAssetRequest{}
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[8]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -478,7 +750,7 @@ func (x *FetchAssetRequest) String() string {
 func (*FetchAssetRequest) ProtoMessage() {}
 
 func (x *FetchAssetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[8]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -491,7 +763,7 @@ func (x *FetchAssetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAssetRequest.ProtoReflect.Descriptor instead.
 func (*FetchAssetRequest) Descriptor() ([]byte, []int) {
-	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{8}
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *FetchAssetRequest) GetAssetUri() string {
@@ -530,7 +802,7 @@ type FetchAssetResponse struct {
 
 func (x *FetchAssetResponse) Reset() {
 	*x = FetchAssetResponse{}
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[9]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -542,7 +814,7 @@ func (x *FetchAssetResponse) String() string {
 func (*FetchAssetResponse) ProtoMessage() {}
 
 func (x *FetchAssetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[9]
+	mi := &file_api_objectstore_v1_objectstore_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -555,7 +827,7 @@ func (x *FetchAssetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAssetResponse.ProtoReflect.Descriptor instead.
 func (*FetchAssetResponse) Descriptor() ([]byte, []int) {
-	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{9}
+	return file_api_objectstore_v1_objectstore_proto_rawDescGZIP(), []int{13}
 }
 
 var File_api_objectstore_v1_objectstore_proto protoreflect.FileDescriptor
@@ -569,14 +841,39 @@ const file_api_objectstore_v1_objectstore_proto_rawDesc = "" +
 	"\n" +
 	"write_path\x18\x03 \x01(\tR\twritePath\x12\x14\n" +
 	"\x05files\x18\x04 \x03(\tR\x05files\"\x17\n" +
-	"\x15FetchSnapshotResponse\"\x91\x01\n" +
+	"\x15FetchSnapshotResponse\"\xb2\x01\n" +
 	"\x15UploadSnapshotRequest\x12!\n" +
 	"\fsnapshot_uri\x18\x01 \x01(\tR\vsnapshotUri\x12 \n" +
 	"\tactor_jwt\x18\x02 \x01(\tB\x03\x80\x01\x01R\bactorJwt\x12\x1d\n" +
 	"\n" +
 	"local_path\x18\x03 \x01(\tR\tlocalPath\x12\x14\n" +
-	"\x05files\x18\x04 \x03(\tR\x05files\"\x18\n" +
-	"\x16UploadSnapshotResponse\";\n" +
+	"\x05files\x18\x04 \x03(\tR\x05files\x12\x1f\n" +
+	"\vindex_files\x18\x05 \x03(\tR\n" +
+	"indexFiles\"\xbe\x01\n" +
+	"\x16UploadSnapshotResponse\x12d\n" +
+	"\findex_sha256\x18\x01 \x03(\v2A.substrate.objectstore.v1.UploadSnapshotResponse.IndexSha256EntryR\vindexSha256\x1a>\n" +
+	"\x10IndexSha256Entry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\x98\x01\n" +
+	"\x16OpenReadSessionRequest\x12!\n" +
+	"\fsnapshot_uri\x18\x01 \x01(\tR\vsnapshotUri\x12\x18\n" +
+	"\aobjects\x18\x02 \x03(\tR\aobjects\x12 \n" +
+	"\tactor_jwt\x18\x03 \x01(\tB\x03\x80\x01\x01R\bactorJwt\x12\x1f\n" +
+	"\vttl_seconds\x18\x04 \x01(\x03R\n" +
+	"ttlSeconds\"\xac\x01\n" +
+	"\x17OpenReadSessionResponse\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12#\n" +
+	"\n" +
+	"capability\x18\x02 \x01(\fB\x03\x80\x01\x01R\n" +
+	"capability\x12\x1f\n" +
+	"\vsocket_path\x18\x03 \x01(\tR\n" +
+	"socketPath\x12,\n" +
+	"\x12server_cert_sha256\x18\x04 \x01(\fR\x10serverCertSha256\"8\n" +
+	"\x17CloseReadSessionRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\x1a\n" +
+	"\x18CloseReadSessionResponse\";\n" +
 	"\x16CleanupSnapshotRequest\x12!\n" +
 	"\fsnapshot_uri\x18\x01 \x01(\tR\vsnapshotUri\"\x19\n" +
 	"\x17CleanupSnapshotResponse\"G\n" +
@@ -590,10 +887,12 @@ const file_api_objectstore_v1_objectstore_proto_rawDesc = "" +
 	"\n" +
 	"write_path\x18\x03 \x01(\tR\twritePath\x12\x1b\n" +
 	"\tmax_bytes\x18\x04 \x01(\x03R\bmaxBytes\"\x14\n" +
-	"\x12FetchAssetResponse2\xf9\x01\n" +
+	"\x12FetchAssetResponse2\xf0\x03\n" +
 	"\fNodeProvider\x12r\n" +
 	"\rFetchSnapshot\x12..substrate.objectstore.v1.FetchSnapshotRequest\x1a/.substrate.objectstore.v1.FetchSnapshotResponse\"\x00\x12u\n" +
-	"\x0eUploadSnapshot\x12/.substrate.objectstore.v1.UploadSnapshotRequest\x1a0.substrate.objectstore.v1.UploadSnapshotResponse\"\x002\xfc\x01\n" +
+	"\x0eUploadSnapshot\x12/.substrate.objectstore.v1.UploadSnapshotRequest\x1a0.substrate.objectstore.v1.UploadSnapshotResponse\"\x00\x12x\n" +
+	"\x0fOpenReadSession\x120.substrate.objectstore.v1.OpenReadSessionRequest\x1a1.substrate.objectstore.v1.OpenReadSessionResponse\"\x00\x12{\n" +
+	"\x10CloseReadSession\x121.substrate.objectstore.v1.CloseReadSessionRequest\x1a2.substrate.objectstore.v1.CloseReadSessionResponse\"\x002\xfc\x01\n" +
 	"\x0fControlProvider\x12x\n" +
 	"\x0fCleanupSnapshot\x120.substrate.objectstore.v1.CleanupSnapshotRequest\x1a1.substrate.objectstore.v1.CleanupSnapshotResponse\"\x00\x12o\n" +
 	"\fCopySnapshot\x12-.substrate.objectstore.v1.CopySnapshotRequest\x1a..substrate.objectstore.v1.CopySnapshotResponse\"\x002z\n" +
@@ -613,35 +912,45 @@ func file_api_objectstore_v1_objectstore_proto_rawDescGZIP() []byte {
 	return file_api_objectstore_v1_objectstore_proto_rawDescData
 }
 
-var file_api_objectstore_v1_objectstore_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_api_objectstore_v1_objectstore_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_api_objectstore_v1_objectstore_proto_goTypes = []any{
-	(*FetchSnapshotRequest)(nil),    // 0: substrate.objectstore.v1.FetchSnapshotRequest
-	(*FetchSnapshotResponse)(nil),   // 1: substrate.objectstore.v1.FetchSnapshotResponse
-	(*UploadSnapshotRequest)(nil),   // 2: substrate.objectstore.v1.UploadSnapshotRequest
-	(*UploadSnapshotResponse)(nil),  // 3: substrate.objectstore.v1.UploadSnapshotResponse
-	(*CleanupSnapshotRequest)(nil),  // 4: substrate.objectstore.v1.CleanupSnapshotRequest
-	(*CleanupSnapshotResponse)(nil), // 5: substrate.objectstore.v1.CleanupSnapshotResponse
-	(*CopySnapshotRequest)(nil),     // 6: substrate.objectstore.v1.CopySnapshotRequest
-	(*CopySnapshotResponse)(nil),    // 7: substrate.objectstore.v1.CopySnapshotResponse
-	(*FetchAssetRequest)(nil),       // 8: substrate.objectstore.v1.FetchAssetRequest
-	(*FetchAssetResponse)(nil),      // 9: substrate.objectstore.v1.FetchAssetResponse
+	(*FetchSnapshotRequest)(nil),     // 0: substrate.objectstore.v1.FetchSnapshotRequest
+	(*FetchSnapshotResponse)(nil),    // 1: substrate.objectstore.v1.FetchSnapshotResponse
+	(*UploadSnapshotRequest)(nil),    // 2: substrate.objectstore.v1.UploadSnapshotRequest
+	(*UploadSnapshotResponse)(nil),   // 3: substrate.objectstore.v1.UploadSnapshotResponse
+	(*OpenReadSessionRequest)(nil),   // 4: substrate.objectstore.v1.OpenReadSessionRequest
+	(*OpenReadSessionResponse)(nil),  // 5: substrate.objectstore.v1.OpenReadSessionResponse
+	(*CloseReadSessionRequest)(nil),  // 6: substrate.objectstore.v1.CloseReadSessionRequest
+	(*CloseReadSessionResponse)(nil), // 7: substrate.objectstore.v1.CloseReadSessionResponse
+	(*CleanupSnapshotRequest)(nil),   // 8: substrate.objectstore.v1.CleanupSnapshotRequest
+	(*CleanupSnapshotResponse)(nil),  // 9: substrate.objectstore.v1.CleanupSnapshotResponse
+	(*CopySnapshotRequest)(nil),      // 10: substrate.objectstore.v1.CopySnapshotRequest
+	(*CopySnapshotResponse)(nil),     // 11: substrate.objectstore.v1.CopySnapshotResponse
+	(*FetchAssetRequest)(nil),        // 12: substrate.objectstore.v1.FetchAssetRequest
+	(*FetchAssetResponse)(nil),       // 13: substrate.objectstore.v1.FetchAssetResponse
+	nil,                              // 14: substrate.objectstore.v1.UploadSnapshotResponse.IndexSha256Entry
 }
 var file_api_objectstore_v1_objectstore_proto_depIdxs = []int32{
-	0, // 0: substrate.objectstore.v1.NodeProvider.FetchSnapshot:input_type -> substrate.objectstore.v1.FetchSnapshotRequest
-	2, // 1: substrate.objectstore.v1.NodeProvider.UploadSnapshot:input_type -> substrate.objectstore.v1.UploadSnapshotRequest
-	4, // 2: substrate.objectstore.v1.ControlProvider.CleanupSnapshot:input_type -> substrate.objectstore.v1.CleanupSnapshotRequest
-	6, // 3: substrate.objectstore.v1.ControlProvider.CopySnapshot:input_type -> substrate.objectstore.v1.CopySnapshotRequest
-	8, // 4: substrate.objectstore.v1.AssetProvider.FetchAsset:input_type -> substrate.objectstore.v1.FetchAssetRequest
-	1, // 5: substrate.objectstore.v1.NodeProvider.FetchSnapshot:output_type -> substrate.objectstore.v1.FetchSnapshotResponse
-	3, // 6: substrate.objectstore.v1.NodeProvider.UploadSnapshot:output_type -> substrate.objectstore.v1.UploadSnapshotResponse
-	5, // 7: substrate.objectstore.v1.ControlProvider.CleanupSnapshot:output_type -> substrate.objectstore.v1.CleanupSnapshotResponse
-	7, // 8: substrate.objectstore.v1.ControlProvider.CopySnapshot:output_type -> substrate.objectstore.v1.CopySnapshotResponse
-	9, // 9: substrate.objectstore.v1.AssetProvider.FetchAsset:output_type -> substrate.objectstore.v1.FetchAssetResponse
-	5, // [5:10] is the sub-list for method output_type
-	0, // [0:5] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	14, // 0: substrate.objectstore.v1.UploadSnapshotResponse.index_sha256:type_name -> substrate.objectstore.v1.UploadSnapshotResponse.IndexSha256Entry
+	0,  // 1: substrate.objectstore.v1.NodeProvider.FetchSnapshot:input_type -> substrate.objectstore.v1.FetchSnapshotRequest
+	2,  // 2: substrate.objectstore.v1.NodeProvider.UploadSnapshot:input_type -> substrate.objectstore.v1.UploadSnapshotRequest
+	4,  // 3: substrate.objectstore.v1.NodeProvider.OpenReadSession:input_type -> substrate.objectstore.v1.OpenReadSessionRequest
+	6,  // 4: substrate.objectstore.v1.NodeProvider.CloseReadSession:input_type -> substrate.objectstore.v1.CloseReadSessionRequest
+	8,  // 5: substrate.objectstore.v1.ControlProvider.CleanupSnapshot:input_type -> substrate.objectstore.v1.CleanupSnapshotRequest
+	10, // 6: substrate.objectstore.v1.ControlProvider.CopySnapshot:input_type -> substrate.objectstore.v1.CopySnapshotRequest
+	12, // 7: substrate.objectstore.v1.AssetProvider.FetchAsset:input_type -> substrate.objectstore.v1.FetchAssetRequest
+	1,  // 8: substrate.objectstore.v1.NodeProvider.FetchSnapshot:output_type -> substrate.objectstore.v1.FetchSnapshotResponse
+	3,  // 9: substrate.objectstore.v1.NodeProvider.UploadSnapshot:output_type -> substrate.objectstore.v1.UploadSnapshotResponse
+	5,  // 10: substrate.objectstore.v1.NodeProvider.OpenReadSession:output_type -> substrate.objectstore.v1.OpenReadSessionResponse
+	7,  // 11: substrate.objectstore.v1.NodeProvider.CloseReadSession:output_type -> substrate.objectstore.v1.CloseReadSessionResponse
+	9,  // 12: substrate.objectstore.v1.ControlProvider.CleanupSnapshot:output_type -> substrate.objectstore.v1.CleanupSnapshotResponse
+	11, // 13: substrate.objectstore.v1.ControlProvider.CopySnapshot:output_type -> substrate.objectstore.v1.CopySnapshotResponse
+	13, // 14: substrate.objectstore.v1.AssetProvider.FetchAsset:output_type -> substrate.objectstore.v1.FetchAssetResponse
+	8,  // [8:15] is the sub-list for method output_type
+	1,  // [1:8] is the sub-list for method input_type
+	1,  // [1:1] is the sub-list for extension type_name
+	1,  // [1:1] is the sub-list for extension extendee
+	0,  // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_api_objectstore_v1_objectstore_proto_init() }
@@ -655,7 +964,7 @@ func file_api_objectstore_v1_objectstore_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_objectstore_v1_objectstore_proto_rawDesc), len(file_api_objectstore_v1_objectstore_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

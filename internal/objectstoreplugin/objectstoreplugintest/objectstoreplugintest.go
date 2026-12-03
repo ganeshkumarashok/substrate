@@ -43,6 +43,14 @@ func (c nodeClient) UploadSnapshot(ctx context.Context, in *objectstorev1.Upload
 	return c.p.UploadSnapshot(ctx, in)
 }
 
+func (c nodeClient) OpenReadSession(ctx context.Context, in *objectstorev1.OpenReadSessionRequest, _ ...grpc.CallOption) (*objectstorev1.OpenReadSessionResponse, error) {
+	return c.p.OpenReadSession(ctx, in)
+}
+
+func (c nodeClient) CloseReadSession(ctx context.Context, in *objectstorev1.CloseReadSessionRequest, _ ...grpc.CallOption) (*objectstorev1.CloseReadSessionResponse, error) {
+	return c.p.CloseReadSession(ctx, in)
+}
+
 // AssetClient returns a client that calls p directly.
 func AssetClient(p *objectstoreplugin.AssetPlugin) objectstorev1.AssetProviderClient {
 	return assetClient{p}

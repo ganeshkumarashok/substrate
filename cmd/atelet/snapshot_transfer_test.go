@@ -170,6 +170,14 @@ func (p failingNodePlugin) UploadSnapshot(context.Context, *objectstore.UploadSn
 	return nil, p.err
 }
 
+func (p failingNodePlugin) OpenReadSession(context.Context, *objectstore.OpenReadSessionRequest, ...grpc.CallOption) (*objectstore.OpenReadSessionResponse, error) {
+	return nil, p.err
+}
+
+func (p failingNodePlugin) CloseReadSession(context.Context, *objectstore.CloseReadSessionRequest, ...grpc.CallOption) (*objectstore.CloseReadSessionResponse, error) {
+	return nil, p.err
+}
+
 // An object-store plugin that cannot be reached reaches ate-api-server as
 // Unavailable, which it retries, rather than Internal, which crashes the
 // actor. The upload after CheckpointWorkload is the exception: a retried
