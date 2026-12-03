@@ -143,12 +143,10 @@ func (c *config) validate() error {
 		}
 	}
 
-	if c.passthrough() {
-		// Nothing else is required: no remote file needs a session,
-		// capability, or object names. Extra fields are still validated
-		// below if present, since a config that sets them alongside
-		// passthrough is more likely a mistake than deliberate.
-	}
+	// In passthrough mode, nothing else is required: no remote file needs a
+	// session, capability, or object names. Files entries (if any - a config
+	// that sets passthrough alongside files is more likely a mistake than
+	// deliberate) are still validated below.
 	for name, lf := range c.Files {
 		if err := checkStringField("files key", name, true); err != nil {
 			return err
