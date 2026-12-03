@@ -385,6 +385,12 @@ func TestReadServerConcurrencyCap(t *testing.T) {
 	for backend.inFlight.Load() < sessionConcurrency && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
+	// Also wait for the refused request to come back before releasing the
+	// gate: otherwise, under load, the 33rd request can reach admission only
+	// after the gate opened and a slot freed, and be served.
+	for len(results) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	close(backend.gate)
 	wg.Wait()
 	close(results)
