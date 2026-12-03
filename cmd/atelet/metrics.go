@@ -78,13 +78,19 @@ type snapshotOp struct {
 	kind              string
 	fidelity          string
 	sandboxClass      string
+	// restoreMode is ateattr.RestoreModeLazy or RestoreModeFull, set once a
+	// restore has decided whether it reads pages.img lazily; empty for every
+	// checkpoint and for a restore that has not reached that decision yet
+	// (or failed before it), so it is omitted rather than reported as a
+	// bogus third value.
+	restoreMode string
 }
 
 // attrs omits kind and sandbox class while they are unknown (a restore that
 // failed before reading the snapshot manifest) rather than emitting an
 // empty-string series.
 func (o snapshotOp) attrs() []attribute.KeyValue {
-	attrs := make([]attribute.KeyValue, 0, 5)
+	attrs := make([]attribute.KeyValue, 0, 6)
 	attrs = append(attrs,
 		ateattr.TemplateAtespaceKey.String(o.templateNamespace),
 		ateattr.TemplateNameKey.String(o.templateName),
@@ -95,6 +101,9 @@ func (o snapshotOp) attrs() []attribute.KeyValue {
 	}
 	if o.sandboxClass != "" {
 		attrs = append(attrs, ateattr.SandboxClassAttribute(o.sandboxClass))
+	}
+	if o.restoreMode != "" {
+		attrs = append(attrs, ateattr.RestoreModeKey.String(o.restoreMode))
 	}
 	return attrs
 }

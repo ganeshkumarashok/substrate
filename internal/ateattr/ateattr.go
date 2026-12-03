@@ -161,6 +161,7 @@ const (
 	SnapshotKindKey        = attribute.Key("ate.snapshot.kind")
 	SnapshotFidelityKey    = attribute.Key("ate.snapshot.fidelity")
 	SnapshotPhaseKey       = attribute.Key("ate.snapshot.phase")
+	RestoreModeKey         = attribute.Key("ate.snapshot.restore_mode")
 	ImageCacheOutcomeKey   = attribute.Key("ate.imagecache.outcome")
 	FileCacheNameKey       = attribute.Key("ate.filecache.name")
 	FileCacheGCOutcomeKey  = attribute.Key("ate.filecache.gc.outcome")
@@ -387,6 +388,17 @@ const (
 	SnapshotFidelityRootfs  = "rootfs"
 	SnapshotFidelityMemory  = "memory"
 	SnapshotFidelityUnknown = "unknown"
+)
+
+// Values for RestoreModeKey: whether a restore read pages.img lazily,
+// through ate-checkpointgofer, or downloaded it up front as every restore
+// did before lazy restore. Set only once the choice is known (never for a
+// local restore, which has no such choice); see restoreSnapshotKind's
+// sibling, restoreMode, in metrics.go. "download" under RestoreModeLazy
+// covers only the small files fetched up front, not pages.img.
+const (
+	RestoreModeLazy = "lazy"
+	RestoreModeFull = "full"
 )
 
 // SnapshotUploadOverdueBandKey buckets how long past the upload delay an

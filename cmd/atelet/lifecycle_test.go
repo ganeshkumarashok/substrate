@@ -100,6 +100,10 @@ type fakeWorker struct {
 	workerEpoch int64
 	// executionUID is the most recent RunWorkload or RestoreWorkload identity.
 	executionUID string
+	// lastRestoreReq is the most recent RestoreWorkloadRequest atelet sent,
+	// recorded so a test can inspect fields (e.g. LazyRestore) that the
+	// narrower records above do not already expose. Guarded by mu.
+	lastRestoreReq *ateworkerpb.RestoreWorkloadRequest
 	// fidelities records the fidelity each checkpoint or restore arrived
 	// with, by RPC name.
 	fidelities map[string]ateworkerpb.SnapshotFidelity
@@ -138,6 +142,14 @@ func (f *fakeWorker) stoppedBy() *ateworkerpb.CheckpointWorkloadResponse {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.stoppedByResp
+}
+
+// lastRestore returns the most recent RestoreWorkloadRequest, or nil if none
+// arrived yet.
+func (f *fakeWorker) lastRestore() *ateworkerpb.RestoreWorkloadRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastRestoreReq
 }
 
 func (f *fakeWorker) recordFidelity(rpc string, fidelity ateworkerpb.SnapshotFidelity) {
@@ -208,6 +220,7 @@ func (f *fakeWorker) CheckpointWorkload(ctx context.Context, req *ateworkerpb.Ch
 func (f *fakeWorker) RestoreWorkload(_ context.Context, req *ateworkerpb.RestoreWorkloadRequest) (*ateworkerpb.RestoreWorkloadResponse, error) {
 	f.mu.Lock()
 	f.executionUID = req.GetExecutionUid()
+	f.lastRestoreReq = req
 	f.mu.Unlock()
 	f.recordActorDirs("RestoreWorkload", req.GetActorDirs())
 	f.recordFidelity("RestoreWorkload", req.GetFidelity())

@@ -74,20 +74,36 @@ func (s *Atelet) fetchSnapshotFiles(ctx context.Context, actor actorRef, snapsho
 // an upload that can be retried reports it through pluginsocket.CallError,
 // one that cannot does not.
 func (s *Atelet) uploadSnapshotFiles(ctx context.Context, actor actorRef, snapshotURI, srcDir string, files []string, opts ...grpc.CallOption) error {
+	_, err := s.uploadSnapshotFilesIndexed(ctx, actor, snapshotURI, srcDir, files, nil, opts...)
+	return err
+}
+
+// uploadSnapshotFilesIndexed is uploadSnapshotFiles, additionally asking the
+// plugin to build a random-access index for each name in indexFiles (a
+// subset of files; spec section 1). It returns the plugin's
+// index_sha256 response verbatim: a name present in indexFiles but absent
+// from the returned map means the plugin did not build (or does not
+// support) an index for it, which is never an upload failure (spec section
+// 5) - only a caller that wants an index checks for its absence.
+func (s *Atelet) uploadSnapshotFilesIndexed(ctx context.Context, actor actorRef, snapshotURI, srcDir string, files, indexFiles []string, opts ...grpc.CallOption) (map[string][]byte, error) {
 	if len(files) == 0 {
-		return nil
+		return nil, nil
 	}
 	jwt, err := s.workerActorJWT(ctx, actor)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = s.objectStorePlugin.UploadSnapshot(ctx, &objectstore.UploadSnapshotRequest{
+	resp, err := s.objectStorePlugin.UploadSnapshot(ctx, &objectstore.UploadSnapshotRequest{
 		SnapshotUri: snapshotURI,
 		LocalPath:   srcDir,
 		Files:       files,
+		IndexFiles:  indexFiles,
 		ActorJwt:    jwt,
 	}, opts...)
-	return pluginCallError("upload", snapshotURI, err)
+	if err != nil {
+		return nil, pluginCallError("upload", snapshotURI, err)
+	}
+	return resp.GetIndexSha256(), nil
 }
 
 // fetchManifest returns a snapshot's manifest. The returned error is the

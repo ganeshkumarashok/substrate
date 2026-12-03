@@ -112,6 +112,17 @@ type sandboxAssetsRecord struct {
 	// reboot. Set only in the manifest of a local copy, never in an uploaded
 	// one.
 	BootID string `json:"bootId,omitempty"`
+	// LazyIndexes maps a snapshot file's base name (today, only ever
+	// "pages.img") to the hex-encoded SHA-256 of the <file>.zidx object the
+	// object-store plugin wrote for it, when --snapshot-lazy-index asked for
+	// one at upload (spec section 1). A file with no entry here has no
+	// index, whether because indexing was not requested or the plugin does
+	// not support it; a restore then cannot read that file lazily. Set only
+	// when uploadSnapshot asked to index and got a digest back; never
+	// trusted as an integrity source except through this field, since it
+	// comes from the plugin's own response, not from anything read back off
+	// shared storage.
+	LazyIndexes map[string]string `json:"lazyIndexes,omitempty"`
 }
 
 // ensureSandboxAssets stages every asset in the record under dstDir, named
