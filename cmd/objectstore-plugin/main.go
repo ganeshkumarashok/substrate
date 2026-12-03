@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -54,6 +55,15 @@ import (
 
 const usage = `usage: objectstore-plugin <node|control|healthcheck> [flags]`
 
+// readServerShutdownGrace bounds how long the lazy-restore read server waits
+// for in-flight reads to finish during a graceful shutdown.
+const readServerShutdownGrace = 10 * time.Second
+
+// sessionSweepInterval is how often an idle plugin drops expired or idled-out
+// lazy-restore read sessions that no new OpenReadSession call has reclaimed
+// opportunistically (objectstoreplugin.NodePlugin.RunSessionSweeper).
+const sessionSweepInterval = time.Minute
+
 // serviceDNSTrustBundle is the CA bundle of the install's service DNS
 // certificates, which the exchange, ate-api-server and ate-idp-server serve.
 const serviceDNSTrustBundle = "/run/servicedns.podcert.ate.dev/trust-bundle.pem"
@@ -70,6 +80,7 @@ func main() {
 	uploadMemory := flags.String("upload-memory-budget", resource.NewQuantity(objectstorage.DefaultUploadMemory, resource.BinarySI).String(), "node mode: shared memory reservations for snapshot compression and upload buffers, as a Kubernetes quantity; uploads wait for capacity")
 	assetStagingDir := flags.String("asset-staging-dir", "/var/lib/objectstore-plugin/asset-staging", "node mode: directory sandbox assets are downloaded into and verified before they are copied below --root; must not be below --root or readable by the caller")
 	assetStagingCapacity := flags.String("asset-staging-capacity", "8Gi", "node mode: the most sandbox asset downloads in --asset-staging-dir may hold at once, as a Kubernetes quantity; downloads wait for space, and an asset larger than this is refused")
+	readSocket := flags.String("read-socket", "", "node mode: Unix socket to serve lazy-restore read sessions on (TLS 1.3, a fresh self-signed ECDSA P-256 certificate generated in memory at startup and pinned by callers); empty (the default) disables lazy restore, and OpenReadSession then returns Unimplemented")
 	timeout := flags.Duration("timeout", 5*time.Second, "healthcheck mode: how long to wait for the plugin to report that it is serving")
 	apiHost := installdefaults.APIServiceHost(installdefaults.NamespaceFromPodEnv())
 	var ncfg exchangeclient.Config
@@ -117,8 +128,18 @@ func main() {
 	defer serverboot.ShutdownProvider("TracerProvider", tp.Shutdown)
 
 	srv := grpc.NewServer(grpc.StatsHandler(otelgrpc.NewServerHandler()))
-	// stopExchange drains the credential exchange, when control mode serves it.
+	// Canceled on SIGTERM, before the drain sequence below; also the lifetime
+	// of the lazy-restore session sweeper, when node mode runs one.
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	// stopExchange drains the credential exchange, when control mode serves
+	// it; stopReadServer drains the lazy-restore read server, when node mode
+	// serves one. Both default to no-ops, and readServerDrained starts
+	// already closed so the final wait below is a no-op when neither runs.
 	stopExchange := func() {}
+	stopReadServer := func() {}
+	readServerDrained := make(chan struct{})
+	close(readServerDrained)
 	switch mode {
 	case "node":
 		objects, err := objectstorage.NewFromEnv(ctx)
@@ -140,6 +161,18 @@ func main() {
 			defer creds.Close()
 			nodeOpts = append(nodeOpts, objectstoreplugin.WithCredentials(creds))
 		}
+		// The read server's certificate is generated before the plugin, so
+		// WithReadServer can advertise its digest; NewReadServer below
+		// presents the same certificate.
+		var readCert tls.Certificate
+		if *readSocket != "" {
+			cert, certSHA256, err := objectstoreplugin.GenerateReadServerCert()
+			if err != nil {
+				serverboot.Fatal(ctx, "Failed to generate the lazy-restore read server's certificate", err)
+			}
+			readCert = cert
+			nodeOpts = append(nodeOpts, objectstoreplugin.WithReadServer(*readSocket, certSHA256))
+		}
 		plugin, err := objectstoreplugin.NewNodePlugin(objects, *root, uploadCapacity, nodeOpts...)
 		if err != nil {
 			serverboot.Fatal(ctx, "Invalid node upload configuration", err)
@@ -157,6 +190,30 @@ func main() {
 			serverboot.Fatal(ctx, "Invalid --asset-staging-dir", err)
 		}
 		objectstorev1.RegisterAssetProviderServer(srv, assets)
+		if *readSocket != "" {
+			rs, err := objectstoreplugin.NewReadServer(plugin, *readSocket, readCert)
+			if err != nil {
+				serverboot.Fatal(ctx, "Failed to start the lazy-restore read server", err)
+			}
+			go func() {
+				if err := rs.Serve(); err != nil {
+					slog.ErrorContext(ctx, "Lazy-restore read server stopped serving", slog.Any("err", err))
+				}
+			}()
+			go plugin.RunSessionSweeper(sigCtx, sessionSweepInterval)
+			readServerDrained = make(chan struct{})
+			stopReadServer = func() {
+				go func() {
+					defer close(readServerDrained)
+					shutdownCtx, cancel := context.WithTimeout(context.Background(), readServerShutdownGrace)
+					defer cancel()
+					if err := rs.Shutdown(shutdownCtx); err != nil {
+						slog.WarnContext(ctx, "Lazy-restore read server did not shut down cleanly", slog.Any("err", err))
+					}
+				}()
+			}
+			slog.InfoContext(ctx, "Serving lazy-restore read sessions", slog.String("read_socket", *readSocket))
+		}
 	case "control":
 		store, err := newObjectStore(ctx)
 		if err != nil {
@@ -183,9 +240,8 @@ func main() {
 
 	// Finish in-flight transfers on SIGTERM. The pod's grace period bounds
 	// how long that may take. The exchange, when served, drains at the same
-	// time as the socket rather than after it.
-	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
-	defer stop()
+	// time as the socket rather than after it; so does the lazy-restore read
+	// server.
 	exchangeDrained := make(chan struct{})
 	go func() {
 		<-sigCtx.Done()
@@ -194,6 +250,7 @@ func main() {
 			stopExchange()
 			close(exchangeDrained)
 		}()
+		stopReadServer()
 		srv.GracefulStop()
 	}()
 
@@ -201,8 +258,10 @@ func main() {
 	if err := srv.Serve(lis); err != nil {
 		serverboot.Fatal(ctx, "Serve failed", err)
 	}
-	// Serve returns only once GracefulStop ran, so the exchange is draining.
+	// Serve returns only once GracefulStop ran, so the exchange and the read
+	// server are draining.
 	<-exchangeDrained
+	<-readServerDrained
 }
 
 // newObjectStore builds the client the control plugin manages snapshot

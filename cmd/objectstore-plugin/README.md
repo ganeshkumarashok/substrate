@@ -122,6 +122,33 @@ succeed. The existing two-RPC flow (data, then manifest) also uses the same
 budget; a manifest small enough for one request reserves only that request's
 buffers.
 
+## Lazy-restore read sessions
+
+`node` mode also implements `OpenReadSession`/`CloseReadSession`
+(`api/objectstore/v1/objectstore.proto`): a caller on the plugin's own node
+socket (atelet) authorizes a session exactly as it authorizes `FetchSnapshot`,
+and gets back a capability good on a second, separate server, `readserver.go`.
+
+That server is disabled by default. Setting `--read-socket` (for example
+`/var/lib/ate/objectstore-read/read.sock`, the path worker pods and atelet
+both reach under the shared `/var/lib/ate` directory) starts it: TLS 1.3 only,
+a fresh in-memory ECDSA P-256 self-signed certificate every start (never
+written to disk; callers pin its SHA-256 rather than validating a chain), and
+two routes, a ranged `GET` of one session's objects and a `DELETE` that closes
+one. It shares the node plugin's storage client and credentials, through a
+local `rangeGetter` interface the S3 and GCS clients implement; a backend that
+does not reserves the socket but fails every read with an internal error,
+never a silent full download. Leaving `--read-socket` empty makes
+`OpenReadSession` answer `UNIMPLEMENTED`, the same signal an older plugin
+without the RPC at all gives, so atelet's fallback to a full restore needs no
+separate check for "supported but not configured".
+
+The server drains on the same `SIGTERM` as the socket: in-flight reads get a
+short grace period before the process exits.
+
+See `pkg/lazysnapshot` for the client side (`NewHTTPFetcher`), and the design
+doc's §7.3 for the threat model this implements.
+
 ### Validation
 
 ```sh
