@@ -155,7 +155,15 @@ func TestHTTPFetcherEndToEnd(t *testing.T) {
 	}
 }
 
-func TestHTTPFetcherCloseEndsTheSession(t *testing.T) {
+// TestHTTPFetcherCloseSendsDELETE checks that Close reaches the server (DELETE
+// the session) and is idempotent. It does not assert that a read after Close
+// fails outright: spec 3.2's post-DELETE grace period (idle timeout 60 s
+// after DELETE) means the session stays reachable for a trailing read for a
+// while, by design (internal/objectstoreplugin/session_test.go and
+// readserver_test.go cover that timing at the server, where the session
+// table's clock can be moved forward without sleeping; this package has no
+// access to it from outside).
+func TestHTTPFetcherCloseSendsDELETE(t *testing.T) {
 	backend := &fakeBackend{objects: map[string][]byte{
 		testBucket + "/" + testKeyPrefix + "/pages.img.zstd": make([]byte, 64),
 	}}
@@ -169,11 +177,13 @@ func TestHTTPFetcherCloseEndsTheSession(t *testing.T) {
 	if err := fetcher.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if err := fetcher.FetchRange(t.Context(), "pages.img.zstd", 0, make([]byte, 8)); err == nil {
-		t.Error("FetchRange after Close succeeded; the session should have been closed")
+	// Inside the post-DELETE grace period, not gone outright: a read racing
+	// Close (or one just after it) must still succeed.
+	if err := fetcher.FetchRange(t.Context(), "pages.img.zstd", 0, make([]byte, 8)); err != nil {
+		t.Errorf("FetchRange within the post-Close grace period = %v, want success", err)
 	}
-	// Close is idempotent: the session is already gone (404), which the
-	// client treats as "already closed", not an error.
+	// Close is idempotent: a second DELETE on an already-closed session is a
+	// 404, which the client treats as "already closed", not an error.
 	if err := fetcher.Close(); err != nil {
 		t.Errorf("second Close: %v", err)
 	}

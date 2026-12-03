@@ -51,6 +51,14 @@ const (
 	// successful read (spec: "idle timeout ... 5 min without reads").
 	defaultIdleTimeout = 5 * time.Minute
 
+	// defaultDeleteGrace is how long a session stays reachable for reads after
+	// DELETE/CloseReadSession (spec: "idle timeout 60 s after DELETE"), so a
+	// read already in flight on the read server (gVisor's async page loader
+	// can race ate-checkpointgofer's Destroy()) is not refused just because it
+	// lost that race. closeLocked only ever shortens a session's idle
+	// deadline to this much from now, never lengthens it.
+	defaultDeleteGrace = 60 * time.Second
+
 	// defaultByteBudget is the per-session cap on bytes served when the
 	// plugin has no cheaper way to learn the referenced objects' sizes ahead
 	// of time (spec: "byte budget ... else 64 GiB"). This prototype always
@@ -99,9 +107,9 @@ type session struct {
 	objectKeys map[string]string
 	transfer   *transfer
 
-	// For logs only (readserver.go's logReadFailure, readsession.go's RPC
-	// logs): never the raw snapshot URI, so a log line never carries a full
-	// bucket path.
+	// atespace, owner and name are for logs only (readserver.go's
+	// logReadFailure, readsession.go's RPC logs): never the raw snapshot URI,
+	// so a log line never carries a full bucket path.
 	atespace string
 	owner    string
 	name     string
@@ -110,10 +118,20 @@ type session struct {
 
 	// Guarded by the owning sessionTable's mu.
 	idleDeadline time.Time
-	closed       bool
-	inFlight     int
-	bytesServed  int64
-	byteBudget   int64
+	// closed marks a session DELETE/CloseReadSession has been requested for
+	// (closeLocked). It does not remove the row or refuse reads by itself:
+	// acquireRead and reapLocked still go by idleDeadline and expiry alone, so
+	// a read already in flight when DELETE arrived, or one that merely races
+	// it, still succeeds inside the grace window closeLocked already brought
+	// idleDeadline in to (spec 3.2: "idle timeout 60 s after DELETE"). What
+	// closed changes is that a successful read no longer pushes idleDeadline
+	// back out (or DELETE would never actually take effect against a session
+	// still being read), and that a second close attempt is refused (S6:
+	// uniform refusal), instead of succeeding again.
+	closed      bool
+	inFlight    int
+	bytesServed int64
+	byteBudget  int64
 }
 
 // sessionTable holds every open read session. The zero value is not usable;
@@ -127,6 +145,9 @@ type sessionTable struct {
 
 	now         func() time.Time
 	idleTimeout time.Duration
+	// deleteGrace is how long a closed session stays reachable for reads
+	// (closeLocked); see defaultDeleteGrace.
+	deleteGrace time.Duration
 	byteBudget  int64
 	concurrency int
 	maxSessions int
@@ -139,6 +160,7 @@ func newSessionTable() *sessionTable {
 		byID:        map[string]*session{},
 		now:         time.Now,
 		idleTimeout: defaultIdleTimeout,
+		deleteGrace: defaultDeleteGrace,
 		byteBudget:  defaultByteBudget,
 		concurrency: sessionConcurrency,
 		maxSessions: maxOpenSessions,
@@ -189,34 +211,55 @@ func (t *sessionTable) openSession(bucket string, objectKeys map[string]string, 
 	return id, capability, nil
 }
 
-// closeByID removes a session unconditionally, the way CloseReadSession does
-// over the plugin's already-authenticated node socket: no capability is
-// presented or needed there, and closing an unknown or already-closed session
-// is not an error (idempotent, like every other RPC this plugin serves).
+// closeByID marks a session closed, the way CloseReadSession does over the
+// plugin's already-authenticated node socket: no capability is presented or
+// needed there, and marking an unknown or already-closed session is not an
+// error (idempotent, like every other RPC this plugin serves). See
+// closeLocked for what "closed" means: the row is not removed outright.
 func (t *sessionTable) closeByID(id string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if s, ok := t.byID[id]; ok {
-		delete(t.byID, id)
-		s.closed = true
-	}
+	t.closeLocked(id)
 }
 
-// closeWithCapability removes a session only if id is open and capability
-// matches its stored hash, the way the read server's DELETE route does:
-// reachable by any worker pod on the node, so closing someone else's session
-// needs the same proof of authorization a read does. It reports whether a
-// session was closed; the caller maps false to the same 404 a bad read gets.
+// closeWithCapability closes a session only if id is open and not already
+// closed and capability matches its stored hash, the way the read server's
+// DELETE route does: reachable by any worker pod on the node, so closing
+// someone else's session needs the same proof of authorization a read does.
+// It reports whether this call closed the session; the caller maps false to
+// the same 404 a bad read gets, including for a session already closed by an
+// earlier DELETE (S6: uniform refusal of a second close), even though that
+// session's row may still be sitting in its grace period.
 func (t *sessionTable) closeWithCapability(id string, capability []byte) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s, ok := t.byID[id]
-	if !ok || !validCapability(s.capabilityHash, capability) {
+	if !ok || s.closed || !validCapability(s.capabilityHash, capability) {
 		return false
 	}
-	delete(t.byID, id)
-	s.closed = true
+	t.closeLocked(id)
 	return true
+}
+
+// closeLocked marks id closed and brings its idle deadline in to at most
+// t.deleteGrace from now, but never pushes it back out: a session already due
+// to idle out sooner (or past its idle deadline or expiry already) keeps that
+// sooner time, so DELETE always only shortens a session's remaining life
+// (spec 3.2: "idle timeout 60 s after DELETE"). The row itself is left for
+// acquireRead and reapLocked to drop once that deadline passes, so a read
+// already racing the DELETE (or one merely issued moments after it) still
+// succeeds instead of 404ing. A missing id is a no-op: closeByID and
+// closeWithCapability are each idempotent on their own terms. t.mu must be
+// held.
+func (t *sessionTable) closeLocked(id string) {
+	s, ok := t.byID[id]
+	if !ok {
+		return
+	}
+	s.closed = true
+	if grace := t.now().Add(t.deleteGrace); s.idleDeadline.After(grace) {
+		s.idleDeadline = grace
+	}
 }
 
 // acquireRead validates id, capability and object against the session table
@@ -225,13 +268,17 @@ func (t *sessionTable) closeWithCapability(id string, capability []byte) bool {
 // returns the session and a release func the caller must call exactly once
 // when the read is done, success or not. Every rejection before the object
 // lookup is errSessionNotFound, on purpose: an unknown id, an expired or
-// idled-out session, and a capability that does not hash to the stored value
-// are indistinguishable to the caller (S6).
+// idled-out session (including one past the grace period closeLocked brought
+// its idle deadline in to), and a capability that does not hash to the stored
+// value are indistinguishable to the caller (S6). A session marked closed but
+// still inside that grace period is not rejected here at all: it is read like
+// any other open session, just one whose idle deadline a success below does
+// not extend.
 func (t *sessionTable) acquireRead(id string, capability []byte, object string, n int64) (*session, func(), error) {
 	now := t.now()
 	t.mu.Lock()
 	s, ok := t.byID[id]
-	if ok && (s.closed || !now.Before(s.expiry) || !now.Before(s.idleDeadline)) {
+	if ok && (!now.Before(s.expiry) || !now.Before(s.idleDeadline)) {
 		delete(t.byID, id)
 		ok = false
 	}
@@ -257,7 +304,9 @@ func (t *sessionTable) acquireRead(id string, capability []byte, object string, 
 	s.inFlight++
 	t.inFlight++
 	s.bytesServed += n
-	s.idleDeadline = now.Add(t.idleTimeout)
+	if !s.closed {
+		s.idleDeadline = now.Add(t.idleTimeout)
+	}
 	t.mu.Unlock()
 
 	var once sync.Once
@@ -272,14 +321,15 @@ func (t *sessionTable) acquireRead(id string, capability []byte, object string, 
 	return s, release, nil
 }
 
-// reapLocked drops sessions that are closed, expired or idled out and have no
-// read in flight. Called opportunistically from openSession so a long-lived
-// plugin does not lose its session budget to callers that vanish without
-// closing (a crashed gofer, a killed worker pod); acquireRead also reaps the
+// reapLocked drops sessions that are expired or idled out (including one
+// closeLocked marked closed, once its shortened grace-period deadline passes)
+// and have no read in flight. Called opportunistically from openSession so a
+// long-lived plugin does not lose its session budget to callers that vanish
+// without closing (a crashed gofer, a killed worker pod); acquireRead also reaps the
 // one row it looks at. t.mu must be held.
 func (t *sessionTable) reapLocked(now time.Time) {
 	for id, s := range t.byID {
-		if s.inFlight == 0 && (s.closed || !now.Before(s.expiry) || !now.Before(s.idleDeadline)) {
+		if s.inFlight == 0 && (!now.Before(s.expiry) || !now.Before(s.idleDeadline)) {
 			delete(t.byID, id)
 		}
 	}

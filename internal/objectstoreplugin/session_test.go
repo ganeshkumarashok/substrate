@@ -27,6 +27,7 @@ func newTestTable(now *time.Time) *sessionTable {
 		byID:        map[string]*session{},
 		now:         func() time.Time { return *now },
 		idleTimeout: time.Minute,
+		deleteGrace: 30 * time.Second,
 		byteBudget:  1024,
 		concurrency: 2,
 		maxSessions: 2,
@@ -244,10 +245,21 @@ func TestCloseByIDIsIdempotentAndNeedsNoCapability(t *testing.T) {
 	tbl := newTestTable(&now)
 	id, capability := openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
 	tbl.closeByID(id)
-	if _, _, err := tbl.acquireRead(id, capability, "a.zstd", 1); !errors.Is(err, errSessionNotFound) {
-		t.Errorf("acquireRead after closeByID = %v, want errSessionNotFound", err)
+
+	// Spec 3.2: "idle timeout 60 s after DELETE" -- a read within the grace
+	// period must still succeed, not be refused outright.
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+		t.Errorf("acquireRead within the post-close grace period = %v, want success", err)
+	} else {
+		release()
 	}
-	tbl.closeByID(id)          // already closed
+
+	now = now.Add(tbl.deleteGrace + time.Second)
+	if _, _, err := tbl.acquireRead(id, capability, "a.zstd", 1); !errors.Is(err, errSessionNotFound) {
+		t.Errorf("acquireRead after the post-close grace period = %v, want errSessionNotFound", err)
+	}
+
+	tbl.closeByID(id)          // already gone
 	tbl.closeByID("never-was") // never existed
 }
 
@@ -259,9 +271,10 @@ func TestCloseWithCapabilityRequiresAMatch(t *testing.T) {
 	if tbl.closeWithCapability(id, []byte("wrong")) {
 		t.Error("closeWithCapability(wrong capability) = true, want false")
 	}
-	if _, _, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
+	if _, release, err := tbl.acquireRead(id, capability, "a.zstd", 1); err != nil {
 		t.Errorf("session closed by a wrong capability attempt: acquireRead = %v", err)
 	} else {
+		release()
 		tbl.closeByID(id)
 	}
 
@@ -271,6 +284,39 @@ func TestCloseWithCapabilityRequiresAMatch(t *testing.T) {
 	}
 	if tbl.closeWithCapability(id2, capability2) {
 		t.Error("closeWithCapability on an already-closed session = true, want false (uniform refusal)")
+	}
+	// The session is still inside its grace period: a read must still
+	// succeed, even though a second close was refused.
+	if _, release, err := tbl.acquireRead(id2, capability2, "a.zstd", 1); err != nil {
+		t.Errorf("acquireRead within the post-close grace period = %v, want success", err)
+	} else {
+		release()
+	}
+}
+
+// TestCloseDoesNotExtendAnAlreadyShorterIdleDeadline covers closeLocked's
+// "never lengthens" property directly: closing a session that was already
+// due to idle out sooner than a fresh grace window must leave its deadline
+// alone, or a trailing read racing DELETE would keep pushing idleDeadline
+// back out to the full grace window and DELETE would never actually take
+// effect.
+func TestCloseDoesNotExtendAnAlreadyShorterIdleDeadline(t *testing.T) {
+	now := time.Now()
+	tbl := newTestTable(&now) // idleTimeout: 1 minute, deleteGrace: 30s
+	opened := now
+	id, _ := openTestSession(t, tbl, map[string]string{"a.zstd": "k"})
+	wantDeadline := opened.Add(tbl.idleTimeout)
+
+	// Close only 10s before the session would have idled out on its own: the
+	// normal idle deadline is already sooner than a fresh 30s grace window.
+	now = opened.Add(tbl.idleTimeout - 10*time.Second)
+	tbl.closeByID(id)
+
+	tbl.mu.Lock()
+	got := tbl.byID[id].idleDeadline
+	tbl.mu.Unlock()
+	if !got.Equal(wantDeadline) {
+		t.Errorf("idleDeadline after closeByID = %v, want the original %v (unextended by the grace window)", got, wantDeadline)
 	}
 }
 

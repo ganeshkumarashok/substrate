@@ -432,7 +432,7 @@ func TestReadServerBudgetExhaustion(t *testing.T) {
 	}
 }
 
-func TestReadServerDeleteClosesSession(t *testing.T) {
+func TestReadServerDeleteGrantsAGracePeriodThenCloses(t *testing.T) {
 	backend := newFakeRangeBackend()
 	backend.put(testBucket, testPrefix+"/pages.img.zstd", make([]byte, 64))
 	h := startReadServerHarness(t, backend)
@@ -460,10 +460,23 @@ func TestReadServerDeleteClosesSession(t *testing.T) {
 		t.Fatalf("DELETE with the right capability = %d, want 204", resp.StatusCode)
 	}
 
+	// Spec 3.2: "idle timeout 60 s after DELETE" -- a trailing read racing the
+	// DELETE (e.g. gVisor's async page loader racing ate-checkpointgofer's
+	// Destroy()) must still succeed inside the grace window, not 404.
+	resp = h.get(t, bearer, fmt.Sprintf("/v1/sessions/%s/objects/pages.img.zstd", id), "bytes=0-9")
+	drain(resp)
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("read inside the post-DELETE grace period = %d, want 206", resp.StatusCode)
+	}
+
+	// Once the grace period elapses, the session is gone.
+	h.plugin.sessions.mu.Lock()
+	h.plugin.sessions.byID[id].idleDeadline = time.Now().Add(-time.Second)
+	h.plugin.sessions.mu.Unlock()
 	resp = h.get(t, bearer, fmt.Sprintf("/v1/sessions/%s/objects/pages.img.zstd", id), "bytes=0-9")
 	drain(resp)
 	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("read after DELETE = %d, want 404", resp.StatusCode)
+		t.Errorf("read after the post-DELETE grace period = %d, want 404", resp.StatusCode)
 	}
 	// DELETE is idempotent, and the same uniform 404 as everything else.
 	resp = h.del(t, bearer, fmt.Sprintf("/v1/sessions/%s", id))
