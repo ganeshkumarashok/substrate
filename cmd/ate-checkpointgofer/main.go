@@ -35,6 +35,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -203,11 +204,47 @@ func discardFD(fd int) error {
 // before hardenSelf is called is, by definition, outside that protection.
 // See run() in main.go, which calls this as its first statement.
 func hardenSelf() error {
-	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", err)
+	if err := setNoNewPrivsAllThreads(); err != nil {
+		return err
 	}
+	// PR_SET_DUMPABLE, unlike PR_SET_NO_NEW_PRIVS, is a process-wide
+	// attribute (prctl(2)): one call affects every thread, present and
+	// future, so this needs no AllThreadsSyscall treatment of its own.
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		return fmt.Errorf("prctl(PR_SET_DUMPABLE): %w", err)
 	}
 	return nil
+}
+
+// setNoNewPrivsAllThreads sets PR_SET_NO_NEW_PRIVS on every OS thread this
+// process currently has, not just the one running this goroutine.
+// no_new_privs is a per-thread attribute (prctl(2): "the no_new_privs
+// attribute is... inherited across fork(2)... but is reset on... a thread
+// created by clone(2) does inherit the setting"; in practice distinct Go
+// runtime threads can each need it set independently) - a plain
+// unix.Prctl(PR_SET_NO_NEW_PRIVS, ...) call only hardens whichever thread
+// happens to run it, leaving any OS thread the Go runtime later creates (to
+// service a blocking syscall, for example) unprotected. That gap is what a
+// prior review of this unit flagged.
+//
+// syscall.AllThreadsSyscall (Go 1.16+) runs the syscall on every thread the
+// runtime currently has and locks the thread set for the duration, so no
+// thread created concurrently can race past it unhardened. It requires
+// CGO_ENABLED=0: with cgo, C code can create threads the Go runtime does not
+// track, which AllThreadsSyscall cannot reach, so it refuses outright
+// (ENOTSUP) rather than silently applying only to Go's own threads. This
+// binary is always built with CGO_ENABLED=0 (hack/build-checkpointgofer.sh,
+// and the nested module pulls in no cgo dependency), so that refusal should
+// never trigger in production; the explicit error here is so that a build
+// that somehow re-enables cgo fails loudly instead of quietly reverting to
+// single-thread hardening.
+func setNoNewPrivsAllThreads() error {
+	_, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, uintptr(unix.PR_SET_NO_NEW_PRIVS), 1, 0)
+	if errno == 0 {
+		return nil
+	}
+	if errno == syscall.ENOTSUP {
+		return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS) across all threads: %w (this binary must be built with CGO_ENABLED=0)", errno)
+	}
+	return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS) across all threads: %w", errno)
 }
