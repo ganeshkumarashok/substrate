@@ -78,14 +78,22 @@ func (p *NodePlugin) OpenReadSession(ctx context.Context, req *objectstore.OpenR
 
 	tr := p.begin(req.GetActorJwt())
 	probeKey := keys[objects[0]]
+	var totalBytes int64
+	var totalKnown bool
 	if err := tr.do(ctx, func(client objectstorage.ObjectStorage, _ *objectstorage.Uploader) error {
-		return probeReadAccess(ctx, client, bucket, probeKey)
+		size, known, err := probeReadAccess(ctx, client, bucket, probeKey)
+		totalBytes, totalKnown = size, known
+		return err
 	}); err != nil {
 		return nil, toStatus(err)
 	}
+	knownObjectBytes := int64(unknownObjectBytes)
+	if sum, ok := sumRemainingObjectSizes(ctx, tr, bucket, keys, objects[1:], totalBytes, totalKnown); ok {
+		knownObjectBytes = sum
+	}
 
 	ttl := clampTTL(req.GetTtlSeconds())
-	id, capability, err := p.sessions.openSession(bucket, keys, tr, ttl, uri.Atespace(), uri.Owner().String(), uri.Name())
+	id, capability, err := p.sessions.openSession(bucket, keys, tr, ttl, uri.Atespace(), uri.Owner().String(), uri.Name(), knownObjectBytes)
 	if err != nil {
 		return nil, status.Error(codes.ResourceExhausted, err.Error())
 	}
@@ -204,21 +212,94 @@ func resolveObjectKeys(uri resources.SnapshotURI, objects []string) (bucket stri
 // that does not implement rangeGetter at all fails the session the same way
 // a real read on it later would, instead of succeeding now and failing every
 // read later.
-func probeReadAccess(ctx context.Context, client objectstorage.ObjectStorage, bucket, object string) error {
+//
+// The same request also reports object's total size, at no extra cost, when
+// the backend's range response carries it (objectstorage.SizeReporter — S3's
+// Content-Range header, GCS's reader Attrs): OpenReadSession uses this to
+// size the session's byte budget tightly (session.go's sizedByteBudget)
+// instead of always falling back to the flat default. size and sizeKnown are
+// only meaningful when err is nil.
+func probeReadAccess(ctx context.Context, client objectstorage.ObjectStorage, bucket, object string) (size int64, sizeKnown bool, err error) {
 	rg, ok := client.(rangeGetter)
 	if !ok {
-		return errBackendUnsupported
+		return 0, false, errBackendUnsupported
 	}
 	rc, err := rg.GetObjectRange(ctx, bucket, object, 0, 1)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	defer rc.Close()
 	var b [1]byte
 	if _, err := io.ReadFull(rc, b[:]); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("while probing read access to %s/%s: %w", bucket, object, err)
+		return 0, false, fmt.Errorf("while probing read access to %s/%s: %w", bucket, object, err)
 	}
-	return nil
+	if sr, ok := rc.(objectstorage.SizeReporter); ok {
+		if n, ok := sr.ObjectSize(); ok {
+			return n, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// sumRemainingObjectSizes extends firstSize/firstKnown — what OpenReadSession
+// already learned about objects[0] from authorizing it (probeReadAccess) —
+// across the rest of the session's objects (objects[1:] in the caller; named
+// rest here), so the per-session byte budget can be the tight, size-derived
+// one (spec 3.2: "3 x Σ object sizes once known") rather than always the flat
+// fallback. It reports (sum, true) only if every object's size was learned
+// and the running sum never overflowed int64; otherwise (whatever sum reached,
+// false), which session.go's sizedByteBudget treats identically to "unknown"
+// regardless of how far the sum got.
+//
+// Unlike the first object's probe, a problem probing any of these — the
+// object does not exist yet, this particular response did not carry a size,
+// a transient backend error — is not fatal to OpenReadSession: it only costs
+// the tighter budget, not the session. That keeps OpenReadSession's
+// authorization contract exactly what it was before this change (checked
+// against the first requested object only; see probeReadAccess's doc
+// comment), while still getting the tighter budget in the only case a real
+// lazy restore is ever in: the manifest that named this index was written
+// only once every one of its objects (pages.img.zstd, pages.img.zidx)
+// already existed, so every probe here succeeds in production.
+func sumRemainingObjectSizes(ctx context.Context, tr *transfer, bucket string, keys map[string]string, rest []string, firstSize int64, firstKnown bool) (sum int64, ok bool) {
+	if !firstKnown {
+		return 0, false
+	}
+	sum = firstSize
+	for _, name := range rest {
+		key := keys[name]
+		var size int64
+		var known bool
+		err := tr.do(ctx, func(client objectstorage.ObjectStorage, _ *objectstorage.Uploader) error {
+			s, k, perr := probeReadAccess(ctx, client, bucket, key)
+			size, known = s, k
+			return perr
+		})
+		if err != nil || !known {
+			return 0, false
+		}
+		next, overflowed := addSizesChecked(sum, size)
+		if overflowed {
+			return 0, false
+		}
+		sum = next
+	}
+	return sum, true
+}
+
+// addSizesChecked adds two non-negative sizes, reporting overflow instead of
+// wrapping, so a backend that somehow reports an adversarial size cannot turn
+// the session's byte budget into something smaller (or negative) than
+// intended via integer wraparound.
+func addSizesChecked(a, b int64) (sum int64, overflowed bool) {
+	if a < 0 || b < 0 {
+		return 0, true
+	}
+	s := a + b
+	if s < a {
+		return 0, true
+	}
+	return s, false
 }
 
 // splitObjectURI splits a <scheme>://<bucket>/<object> URI, as resources

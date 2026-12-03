@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 )
@@ -61,13 +62,24 @@ const (
 
 	// defaultByteBudget is the per-session cap on bytes served when the
 	// plugin has no cheaper way to learn the referenced objects' sizes ahead
-	// of time (spec: "byte budget ... else 64 GiB"). This prototype always
-	// uses it: computing 3x the objects' real sizes would cost a HEAD per
-	// object on every OpenReadSession, which the spec does not ask for and
-	// which would slow down every lazy restore to save a DoS budget that this
-	// generous a cap already bounds (S6, deviation noted in the unit's
-	// report).
+	// of time, or when sizedByteBudget's 3x computation would overflow or
+	// the known sum is non-positive (spec: "byte budget ... else 64 GiB").
+	// See readsession.go's OpenReadSession and sizedByteBudget: the common
+	// case (every object already exists, which a real lazy restore's
+	// manifest guarantees) instead gets the tighter, size-derived budget
+	// below, learned for free from the same 1-byte range probe
+	// OpenReadSession already issues for authorization (Content-Range /
+	// SizeReporter), plus one more such probe per additional object.
 	defaultByteBudget = 64 << 30
+
+	// byteBudgetMultiple is how many times over the session's objects' real,
+	// known total size its byte budget is set to, per spec section 3.2: "3 x
+	// Σ object sizes once known". Headroom over 1x covers legitimate re-reads
+	// of the same bytes within one session — a retried fetch after a
+	// transient error, and gVisor's own overlapping page-in requests, both
+	// never coalesced by the plugin itself — not just a single linear pass
+	// over every object.
+	byteBudgetMultiple = 3
 
 	// sessionConcurrency is the per-session cap on reads in flight (spec: 32).
 	sessionConcurrency = 32
@@ -168,13 +180,43 @@ func newSessionTable() *sessionTable {
 	}
 }
 
+// unknownObjectBytes is what a caller passes to openSession's
+// knownObjectBytes parameter when it could not learn the session's objects'
+// total size (readsession.go's sumRemainingObjectSizes): every real size is
+// non-negative, so this sentinel can never be confused with one.
+const unknownObjectBytes = -1
+
+// sizedByteBudget turns a (possibly unknown) known total object size into the
+// byte budget a new session opens with: byteBudgetMultiple times that size
+// when it is known and positive and the multiplication does not overflow
+// int64, or the table's flat defaultByteBudget otherwise (spec 3.2: "byte
+// budget (default 3 x Σ object sizes once known, else 64 GiB)"). A
+// known-but-zero sum (every object reported empty) also falls back to the
+// flat default rather than opening a session that can serve zero bytes of a
+// real read before its own budget check refuses it: genuinely empty
+// checkpoint objects are not a case lazy restore's design is trying to make
+// faster, and a self-inflicted zero-byte DoS on a legitimate restore would
+// be a strictly worse outcome than the generous flat cap.
+func (t *sessionTable) sizedByteBudget(knownObjectBytes int64) int64 {
+	if knownObjectBytes <= 0 {
+		return t.byteBudget
+	}
+	if knownObjectBytes > math.MaxInt64/byteBudgetMultiple {
+		return t.byteBudget
+	}
+	return knownObjectBytes * byteBudgetMultiple
+}
+
 // openSession generates a fresh id and capability, stores a new session row
 // scoped to bucket and objectKeys, and returns the id and the plaintext
 // capability (the only time it exists outside this table: the caller hands it
 // to atelet over the gRPC connection it already trusts, and from then on only
 // its SHA-256 is kept). It fails closed with errTooManySessions once
-// maxSessions rows are open.
-func (t *sessionTable) openSession(bucket string, objectKeys map[string]string, tr *transfer, ttl time.Duration, atespace, owner, name string) (id string, capability []byte, err error) {
+// maxSessions rows are open. knownObjectBytes is the sum of the session's
+// objects' real sizes if the caller learned them (readsession.go), or
+// unknownObjectBytes; see sizedByteBudget for how it becomes the session's
+// byte budget.
+func (t *sessionTable) openSession(bucket string, objectKeys map[string]string, tr *transfer, ttl time.Duration, atespace, owner, name string, knownObjectBytes int64) (id string, capability []byte, err error) {
 	idRaw := make([]byte, sessionIDBytes)
 	if _, err := rand.Read(idRaw); err != nil {
 		return "", nil, fmt.Errorf("%w: %v", errRandomSource, err)
@@ -198,7 +240,7 @@ func (t *sessionTable) openSession(bucket string, objectKeys map[string]string, 
 		name:           name,
 		expiry:         now.Add(ttl),
 		idleDeadline:   now.Add(t.idleTimeout),
-		byteBudget:     t.byteBudget,
+		byteBudget:     t.sizedByteBudget(knownObjectBytes),
 	}
 
 	t.mu.Lock()
