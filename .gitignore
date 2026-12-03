@@ -65,9 +65,14 @@ Thumbs.db
 /validate-image-cache
 /tools/apitool/apitool
 /tools/junittool/junittool
+/cmd/ate-checkpointgofer/ate-checkpointgofer
 
 # Substrate agent workspace scratchpads
 .agents/scratch/
 /cmd/benchmarking/isolate/fake-atelet/fake-atelet
 /cmd/benchmarking/isolate/fake-workersync/fake-workersync
 /demos/claude-code-multiplex/ui/ui-server
+
+# Built by hack/build-checkpointgofer.sh; ko packages it into the
+# ateworker-gvisor image from here (see cmd/ate-checkpointgofer/README.md).
+/cmd/ateworker-gvisor/kodata/ate-checkpointgofer
