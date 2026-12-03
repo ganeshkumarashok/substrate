@@ -81,6 +81,7 @@ func main() {
 	assetStagingDir := flags.String("asset-staging-dir", "/var/lib/objectstore-plugin/asset-staging", "node mode: directory sandbox assets are downloaded into and verified before they are copied below --root; must not be below --root or readable by the caller")
 	assetStagingCapacity := flags.String("asset-staging-capacity", "8Gi", "node mode: the most sandbox asset downloads in --asset-staging-dir may hold at once, as a Kubernetes quantity; downloads wait for space, and an asset larger than this is refused")
 	readSocket := flags.String("read-socket", "", "node mode: Unix socket to serve lazy-restore read sessions on (TLS 1.3, a fresh self-signed ECDSA P-256 certificate generated in memory at startup and pinned by callers); empty (the default) disables lazy restore, and OpenReadSession then returns Unimplemented")
+	lazyFrameSize := flags.String("lazy-frame-size", "1Mi", "node mode: zstd frame size UploadSnapshot cuts when building a <file>.zidx index for a file named in index_files, as a Kubernetes quantity; smaller frames cost a little compression ratio for lower demand-fetch latency during a lazy restore")
 	timeout := flags.Duration("timeout", 5*time.Second, "healthcheck mode: how long to wait for the plugin to report that it is serving")
 	apiHost := installdefaults.APIServiceHost(installdefaults.NamespaceFromPodEnv())
 	var ncfg exchangeclient.Config
@@ -150,9 +151,14 @@ func main() {
 		if err != nil {
 			serverboot.Fatal(ctx, "Invalid --upload-memory-budget", err)
 		}
+		lazyFrameBytes, err := parseCapacity(*lazyFrameSize)
+		if err != nil {
+			serverboot.Fatal(ctx, "Invalid --lazy-frame-size", err)
+		}
 		// On GCS every transfer runs on a token scoped to its actor, from the
 		// exchange. S3 has no per-actor credential and keeps the pod's own.
 		var nodeOpts []objectstoreplugin.NodeOption
+		nodeOpts = append(nodeOpts, objectstoreplugin.WithLazyFrameSize(lazyFrameBytes))
 		if !objectstorage.UsesS3() {
 			creds, err := exchangeclient.New(ncfg)
 			if err != nil {

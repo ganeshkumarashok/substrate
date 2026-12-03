@@ -22,13 +22,16 @@
 package objectstoreplugin
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 
 	"go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/internal/resources"
@@ -40,8 +43,14 @@ import (
 
 // This plugin stores each file as <name>.zstd, except manifestFile, which it
 // stores as-is so that snapshots written before atelet used this plugin stay
-// readable.
-const manifestFile = "manifest.json"
+// readable. A file also named in UploadSnapshotRequest.index_files
+// additionally gets a <name>.zidx object (indexSuffix): the frame index
+// objectstorage.SendFileIndexed builds alongside it, uploaded uncompressed
+// (lazy-restore/impl/spec.md §1, §3.1).
+const (
+	manifestFile = "manifest.json"
+	indexSuffix  = ".zidx"
+)
 
 // NodePlugin serves NodeProvider on an object storage client.
 type NodePlugin struct {
@@ -65,6 +74,12 @@ type NodePlugin struct {
 	// same signal an older plugin without the RPC at all gives.
 	readSocketPath       string
 	readServerCertSHA256 [32]byte
+
+	// lazyFrameSize is the frame size UploadSnapshot asks
+	// objectstorage.SendFileIndexed to cut for any file named in
+	// index_files, set by WithLazyFrameSize. Zero (the default) leaves
+	// SendFileIndexed's own default (1 MiB) in place.
+	lazyFrameSize int64
 }
 
 // NewNodePlugin returns a NodePlugin that reads and writes local files only
@@ -106,6 +121,16 @@ func WithReadServer(socketPath string, certSHA256 [32]byte) NodeOption {
 		p.readSocketPath = socketPath
 		p.readServerCertSHA256 = certSHA256
 	}
+}
+
+// WithLazyFrameSize sets the zstd frame size UploadSnapshot asks
+// objectstorage.SendFileIndexed to cut when building a `<file>.zidx` index
+// (spec §1: default 1 MiB = parZstdMinChunk, smaller than the 8 MiB default
+// for a non-indexed upload, because demand-fetch latency during a lazy
+// restore scales with frame size). bytes <= 0 leaves SendFileIndexed's own
+// default in place.
+func WithLazyFrameSize(bytes int64) NodeOption {
+	return func(p *NodePlugin) { p.lazyFrameSize = bytes }
 }
 
 // FetchSnapshot downloads the requested snapshot files into write_path.
@@ -161,9 +186,16 @@ func (p *NodePlugin) FetchSnapshot(ctx context.Context, req *objectstore.FetchSn
 }
 
 // UploadSnapshot uploads the requested files from local_path into the
-// snapshot.
+// snapshot. A file also named in index_files additionally gets a
+// `<file>.zidx` frame index (spec §1, §3.1), uploaded after the file's own
+// data object and before the manifest; its SHA-256 comes back in
+// UploadSnapshotResponse.index_sha256.
 func (p *NodePlugin) UploadSnapshot(ctx context.Context, req *objectstore.UploadSnapshotRequest) (*objectstore.UploadSnapshotResponse, error) {
 	uri, srcDir, err := p.validate(req.GetSnapshotUri(), req.GetLocalPath(), req.GetFiles())
+	if err != nil {
+		return nil, err
+	}
+	indexFiles, err := validateIndexFiles(req.GetIndexFiles(), req.GetFiles())
 	if err != nil {
 		return nil, err
 	}
@@ -173,6 +205,14 @@ func (p *NodePlugin) UploadSnapshot(ctx context.Context, req *objectstore.Upload
 	}
 	defer root.Close()
 	tr := p.begin(req.GetActorJwt())
+
+	var (
+		mu          sync.Mutex
+		indexSHA256 map[string][]byte
+	)
+	if len(indexFiles) > 0 {
+		indexSHA256 = make(map[string][]byte, len(indexFiles))
+	}
 
 	upload := func(ctx context.Context, fileName string) error {
 		local, err := root.Open(fileName)
@@ -193,6 +233,9 @@ func (p *NodePlugin) UploadSnapshot(ctx context.Context, req *objectstore.Upload
 		objectURI, err := uri.ObjectURI(fileName + ".zstd")
 		if err != nil {
 			return fmt.Errorf("while addressing %s in GCS: %w", fileName, err)
+		}
+		if indexFiles[fileName] {
+			return p.uploadIndexed(ctx, tr, uri, fileName, objectURI, local, &mu, indexSHA256)
 		}
 		err = tr.do(ctx, func(_ objectstorage.ObjectStorage, uploader *objectstorage.Uploader) error {
 			if err := rewind(local); err != nil {
@@ -221,7 +264,80 @@ func (p *NodePlugin) UploadSnapshot(ctx context.Context, req *objectstore.Upload
 			return nil, toStatus(err)
 		}
 	}
-	return &objectstore.UploadSnapshotResponse{}, nil
+	return &objectstore.UploadSnapshotResponse{IndexSha256: indexSHA256}, nil
+}
+
+// uploadIndexed uploads fileName's data object, then its frame index, in a
+// single transfer attempt: spec §1's order ("data object, then its index,
+// then ... the manifest last") plus the retry safety SendFileIndexed's own
+// doc comment calls for ("Retries must not leave an index that describes a
+// different attempt's object"). Both steps run inside the same tr.do call,
+// so a credential refusal retries the whole pair together with a fresh
+// client, never the index alone against a data object a different attempt
+// produced: SendFileIndexed's returned index always describes exactly the
+// bytes that same call just put, and re-running it (because this whole
+// closure ran again) simply overwrites the previous attempt's data and index
+// together, with content that compresses identically for identical input
+// (RPCs here are idempotent by design; see the proto doc). sha256(index) is
+// recorded into indexSHA256 (guarded by mu, since UploadSnapshot uploads
+// files concurrently) only once both uploads succeed.
+func (p *NodePlugin) uploadIndexed(ctx context.Context, tr *transfer, uri resources.SnapshotURI, fileName, objectURI string, local *os.File, mu *sync.Mutex, indexSHA256 map[string][]byte) error {
+	indexURI, err := uri.ObjectURI(fileName + indexSuffix)
+	if err != nil {
+		return fmt.Errorf("while addressing %s%s in GCS: %w", fileName, indexSuffix, err)
+	}
+	err = tr.do(ctx, func(_ objectstorage.ObjectStorage, uploader *objectstorage.Uploader) error {
+		if err := rewind(local); err != nil {
+			return err
+		}
+		index, err := uploader.SendFileIndexed(ctx, objectURI, local, p.lazyFrameSize)
+		if err != nil {
+			return fmt.Errorf("while uploading indexed: %w", err)
+		}
+		if err := uploader.Send(ctx, indexURI, bytes.NewReader(index)); err != nil {
+			return fmt.Errorf("while uploading index: %w", err)
+		}
+		sum := sha256.Sum256(index)
+		mu.Lock()
+		indexSHA256[fileName] = sum[:]
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("while uploading %s to GCS: %w", fileName, err)
+	}
+	return nil
+}
+
+// validateIndexFiles checks that indexFiles is a duplicate-free subset of
+// files, excluding the manifest (which is never compressed or indexed; see
+// uploadManifest), and returns it as a set for UploadSnapshot's per-file
+// upload loop. An entry outside files is INVALID_ARGUMENT (spec §3.1: "A
+// plugin that does not support indexing ignores this field" describes a
+// plugin that does not implement index_files at all, not one that accepts a
+// name the caller never asked to upload in the first place).
+func validateIndexFiles(indexFiles, files []string) (map[string]bool, error) {
+	if len(indexFiles) == 0 {
+		return nil, nil
+	}
+	fileSet := make(map[string]bool, len(files))
+	for _, f := range files {
+		fileSet[f] = true
+	}
+	set := make(map[string]bool, len(indexFiles))
+	for _, f := range indexFiles {
+		if f == manifestFile {
+			return nil, status.Errorf(codes.InvalidArgument, "index_files cannot include the manifest (%s)", manifestFile)
+		}
+		if !fileSet[f] {
+			return nil, status.Errorf(codes.InvalidArgument, "index_files entry %q is not in files", f)
+		}
+		if set[f] {
+			return nil, status.Errorf(codes.InvalidArgument, "index_files entry %q is duplicated", f)
+		}
+		set[f] = true
+	}
+	return set, nil
 }
 
 // fetchManifest downloads the uncompressed manifest into root.
