@@ -380,6 +380,46 @@ afterwards:
   client only ever has one buffered read outstanding at a time for these
   sequentially-read files.
 
+## Packaging
+
+`hack/build-checkpointgofer.sh` cross-compiles this nested module
+(`CGO_ENABLED=0`, required by `setNoNewPrivsAllThreads` above, in addition to
+being what a static, distroless-friendly binary needs) for every
+architecture in `GOARCHES` (default `amd64 arm64`, matching `.ko.yaml`'s
+`defaultPlatforms`), embedding the build version with `-X main.version=...`
+(read back at runtime by `version.go`'s `version`, logged on startup and
+written into `stats.json`):
+
+```sh
+hack/build-checkpointgofer.sh            # builds amd64 and arm64
+GOARCHES=arm64 hack/build-checkpointgofer.sh   # builds just arm64
+```
+
+Each architecture is written to its own gitignored path,
+`cmd/ateworker-gvisor/kodata/ate-checkpointgofer-<arch>`, plus a plain,
+unsuffixed `cmd/ateworker-gvisor/kodata/ate-checkpointgofer` that is always a
+copy of the **amd64** build. `ko` packages `cmd/ateworker-gvisor`'s `kodata`
+directory verbatim into every platform image named in `.ko.yaml`'s
+`defaultPlatforms` - it has no notion of a per-platform kodata file, unlike
+`go build`, which already produces a distinct binary per `GOARCH`. One
+shared, unsuffixed path can therefore only ever be correct for one of the
+two platforms `ko` builds `ateworker-gvisor` for; this script's
+per-architecture files exist so that whichever one is actually right for a
+given image build is available under its own name rather than one
+architecture's binary silently landing in the other's image. The plain
+`ate-checkpointgofer` name is kept pointing at amd64 specifically because
+every ateworker-gvisor node pool today is amd64 (this script's own earlier,
+single-architecture revision only ever produced that path), so nothing that
+already looks for it there needs to change; `ate-checkpointgofer-arm64` is
+there, under its own name, for whenever that changes.
+
+Making the arm64 build - or the right architecture generally, by
+`runtime.GOARCH` - actually reach a restoring sandbox (choosing between
+`ate-checkpointgofer` and `ate-checkpointgofer-<arch>` when creating the
+`runsc-checkpointgofer` symlink `GVISOR_SIDECAR_BINARIES_DIR` expects, spec
+section 5) is ateworker-gvisor Go code, which this script and this unit do
+not touch; see "Known deviations / open items" below.
+
 ## Binary size (`GOOS=linux GOARCH=amd64 CGO_ENABLED=0`)
 
 ```
