@@ -149,7 +149,7 @@ func (f *HTTPFetcher) FetchRange(ctx context.Context, object string, off int64, 
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
-			if err := sleepBackoff(ctx, attempt); err != nil {
+			if err := clientBackoff(ctx, attempt); err != nil {
 				return err
 			}
 		}
@@ -273,9 +273,9 @@ func isRetryable(err error) bool {
 	return errors.As(err, &re)
 }
 
-// sleepBackoff waits a jittered, exponentially growing delay before retry
+// clientBackoff waits a jittered, exponentially growing delay before retry
 // attempt (1-indexed), or returns ctx's error if it ends first.
-func sleepBackoff(ctx context.Context, attempt int) error {
+func clientBackoff(ctx context.Context, attempt int) error {
 	delay := retryBaseDelay << uint(attempt-1) //nolint:gosec // attempt is small and bounded by maxRetries
 	if delay <= 0 || delay > retryMaxDelay {
 		delay = retryMaxDelay
