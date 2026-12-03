@@ -58,14 +58,15 @@ docker run --rm \
   go test ./... -v -race -count=1
 ```
 
-`main.go`, `main_unsupported.go`, `server.go`, `server_test.go`, and
-`e2e_test.go` carry a `//go:build linux` (or `!linux`) constraint, since this
-binary only ever runs as a `runsc` sidecar on Linux and several of its
-dependencies (`openat2`, `prctl`, gVisor's `stateio`/`stateipc`) are
-Linux-only. `argv.go`, `config.go`, `stats.go`, and `remote.go` (and their
-tests) are plain Go with no OS-specific calls, so they build and test on any
-platform - that's what let this unit's non-syscall logic be iterated on and
-raced on darwin directly, with the Linux-only pieces verified in Docker.
+`main.go`, `main_unsupported.go`, `main_test.go`, `server.go`,
+`server_test.go`, and `e2e_test.go` carry a `//go:build linux` (or `!linux`)
+constraint, since this binary only ever runs as a `runsc` sidecar on Linux
+and several of its dependencies (`openat2`, `prctl`, gVisor's
+`stateio`/`stateipc`) are Linux-only. `argv.go`, `config.go`, `stats.go`,
+`release.go`, and `remote.go` (and their tests) are plain Go with no
+OS-specific calls, so they build and test on any platform - that's what let
+this unit's non-syscall logic be iterated on and raced on darwin directly,
+with the Linux-only pieces verified in Docker.
 
 ## Pinning the gVisor version
 
@@ -293,9 +294,38 @@ afterwards:
 ## Binary size (`GOOS=linux GOARCH=amd64 CGO_ENABLED=0`)
 
 ```
-go build -ldflags "-X main.version=..."        -> 7.46 MB
-go build -ldflags "-s -w -X main.version=..."  -> 4.95 MB  (hack/build-checkpointgofer.sh does not strip, to keep stack traces useful; add -s -w there if image size matters more)
+go build -ldflags "-X main.version=..."        -> 7.48 MB
+go build -ldflags "-s -w -X main.version=..."  -> 4.96 MB  (hack/build-checkpointgofer.sh does not strip, to keep stack traces useful; add -s -w there if image size matters more)
 ```
+
+## GVISOR_ENFORCE_RELEASE (runsc/gofer version-skew check)
+
+Spec section 4: "runsc passes `GVISOR_ENFORCE_RELEASE=<its version>` (or
+`skip:<v>`) to every sidecar: the gofer must refuse to start unless it names
+the release it was built against (fail closed on runsc/gofer skew)." This
+mirrors `gvisor.dev/gvisor/runsc/gvisorbinaries`'s own
+`VerifyMatchingRelease`/`enforceReleaseEnv` mechanism, which exists
+specifically because the `stateipc`/`urpc` wire protocol between `runsc` and
+a checkpoint gofer is gVisor-internal and not guaranteed stable across
+releases - a mismatched gofer that silently starts serving requests anyway is
+exactly the failure mode this check exists to convert into a hard, obvious
+error (S7).
+
+`checkGVisorRelease` (`release.go`) reads `GVISOR_ENFORCE_RELEASE`, is called
+from `run()` (`main.go`) right after argv parsing and logging are set up (and
+before fd 4 is drained or `ATE_LAZY_RESTORE` is read), and compares it against
+`gvisorRelease` (`version.go`) - a release-label string (e.g.
+`"release-20261102.0"`) kept right next to the `gvisor.dev/gvisor` pin in
+`go.mod`; bump both together when the pin changes. Semantics match upstream's
+`VerifyMatchingRelease` for the "called by a sidecar" case: unset is a
+warning, not a failure (upstream: "should only happen when sidecars are
+launched by hand, which is never supported"); `SKIP`/`SKIP:<release>` and
+`TESTONLY_SKIP[:<release>]` disable enforcement (logged); any other value
+must match `gvisorRelease` exactly, or `run()` returns a non-zero exit code
+with a clear log line (not a panic - see `checkGVisorRelease`'s doc comment
+for why). See `release_test.go` for unit tests of every case and
+`TestRunFailsOnGVisorReleaseMismatch` in `main_test.go` for confirmation that
+it is actually wired into `run()`.
 
 ## Known deviations / open items for the integration phase
 
@@ -318,3 +348,33 @@ go build -ldflags "-s -w -X main.version=..."  -> 4.95 MB  (hack/build-checkpoin
   anyway, as defense in depth, even though it technically comes from
   ateworker (trusted in the design's threat model) rather than a remote
   peer.
+
+## Adversarial review findings (fixed)
+
+An adversarial review of this unit found five real issues, all fixed (see
+git history for this directory):
+
+- **GVISOR_ENFORCE_RELEASE was entirely unimplemented** - see
+  "GVISOR_ENFORCE_RELEASE" above.
+- **hardenSelf ran too late**: `run()` used to call `hardenSelf` (S1, S8's
+  `PR_SET_DUMPABLE=0`) only after argv parsing, draining fd 4, and reading
+  the capability out of `ATE_LAZY_RESTORE` into memory - an avoidable window
+  during which this process was just as dumpable/ptraceable as any
+  freshly-exec'd one, with the capability already resident. `hardenSelf` is
+  now unconditionally `run()`'s first statement (see its doc comment in
+  `main.go`); `TestRunHardensBeforeAnythingElse` in `main_test.go` regression-
+  tests the ordering.
+- **restore_dir's own directory entry had no symlink protection**, unlike
+  every file inside it (`openLocal`'s `RESOLVE_NO_SYMLINKS`): a restore_dir
+  swapped for a symlink before the gofer starts would have been followed
+  silently, rooting every subsequent `RESOLVE_BENEATH` open at the symlink's
+  target. Fixed by `openRestoreDir` in `server.go` (same discipline, scoped to
+  restore_dir's leaf path component only - see its doc comment for why not the
+  whole path).
+- **main.go's `run()` had zero test coverage.** `main_test.go` now drives
+  `run()` end to end (argv -> config -> hardening -> serving) by re-executing
+  this test binary as a disposable child process (see its file-level doc
+  comment for why a child process, not an in-process call).
+- **`writeStats` followed a pre-existing symlink at `stats_path`** (low
+  severity: an actor-private path), unlike every other filesystem write in
+  this unit. Fixed by `writeFileNoFollow` in `server.go`.
