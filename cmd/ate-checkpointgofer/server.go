@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -27,6 +28,7 @@ import (
 	"sync"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 )
@@ -194,8 +196,10 @@ func (g *goferServer) remoteConfigFor(path string) (lazyFile, bool) {
 // doc section 7.2): such a symlink is refused outright (ELOOP) rather than
 // silently followed.
 func (g *goferServer) openLocal(name string) (stateio.AsyncReader, error) {
+	// O_NONBLOCK prevents a planted FIFO from blocking openat2 before Fstat
+	// rejects non-regular files; regular files ignore O_NONBLOCK on Linux.
 	how := unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_CLOEXEC,
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 	}
 	fd, err := unix.Openat2(g.restoreDirFD, name, &how)
@@ -281,6 +285,7 @@ func (g *goferServer) openRemote(name string, lf lazyFile) (stateio.AsyncReader,
 		Capability:  capability,
 		DataObject:  lf.Data,
 		IndexObject: lf.Index,
+		IndexSize:   lf.IndexSize,
 	}
 	copy(rcfg.CertSHA256[:], certSHA256)
 	copy(rcfg.IndexSHA256[:], indexSHA256)
@@ -295,7 +300,128 @@ func (g *goferServer) openRemote(name string, lf lazyFile) (stateio.AsyncReader,
 	g.remoteMu.Lock()
 	g.remoteFiles[name] = rf
 	g.remoteMu.Unlock()
-	return stateio.NewIOReader(rf, remoteMaxFetchBytes, remoteMaxRanges, remoteMaxParallel), nil
+	return newRemoteAsyncReader(g.ctx, rf, remoteMaxFetchBytes, remoteMaxRanges, remoteMaxParallel, g.writeStats), nil
+}
+
+// remoteAsyncReader implements stateio.AsyncReader directly over a remoteFile
+// (instead of gVisor's test-only stateio.IOReader): AddReadv preserves the
+// entire multi-iovec vector so vecRemoteFile plans one coalesced range fetch,
+// and Close cancels its context before joining workers so in-flight HTTP reads
+// abort promptly rather than deadlocking shutdown.
+type remoteAsyncReader struct {
+	stateio.NoRegisterClientFD
+
+	src          remoteFile
+	maxReadBytes uint64
+	maxRanges    int
+	subs         chan remoteReadSub
+	cmps         chan stateio.Completion
+	cancel       context.CancelFunc
+	workers      sync.WaitGroup
+	closeOnce    sync.Once
+	closeErr     error
+	onClose      func()
+}
+
+type remoteReadSub struct {
+	id  int
+	off int64
+	dst stateio.LocalClientRanges
+}
+
+func newRemoteAsyncReader(parent context.Context, src remoteFile, maxReadBytes uint64, maxRanges, maxParallel int, onClose func()) *remoteAsyncReader {
+	ctx, cancel := context.WithCancel(parent)
+	r := &remoteAsyncReader{
+		src:          src,
+		maxReadBytes: maxReadBytes,
+		maxRanges:    maxRanges,
+		subs:         make(chan remoteReadSub, maxParallel),
+		cmps:         make(chan stateio.Completion, maxParallel),
+		cancel:       cancel,
+		onClose:      onClose,
+	}
+	r.workers.Add(maxParallel)
+	for range maxParallel {
+		go r.workerMain(ctx)
+	}
+	return r
+}
+
+func (r *remoteAsyncReader) Close() error {
+	r.closeOnce.Do(func() {
+		r.cancel()
+		r.workers.Wait()
+		r.closeErr = r.src.Close()
+		if r.onClose != nil {
+			// Publish final stats as soon as pages.img closes, before gVisor's
+			// AsyncPagesFileLoad signals restoreDone to `runsc wait -restore`.
+			r.onClose()
+		}
+	})
+	return r.closeErr
+}
+
+func (r *remoteAsyncReader) MaxReadBytes() uint64 { return r.maxReadBytes }
+func (r *remoteAsyncReader) MaxRanges() int       { return r.maxRanges }
+func (r *remoteAsyncReader) MaxParallel() int     { return cap(r.subs) }
+
+func (r *remoteAsyncReader) AddRead(id int, off int64, _ stateio.DestinationFile, _ memmap.FileRange, dstMap []byte) {
+	r.subs <- remoteReadSub{
+		id:  id,
+		off: off,
+		dst: stateio.LocalClientMapping(dstMap),
+	}
+}
+
+func (r *remoteAsyncReader) AddReadv(id int, off int64, _ uint64, _ stateio.DestinationFile, _ []memmap.FileRange, dstMaps []unix.Iovec) {
+	r.subs <- remoteReadSub{
+		id:  id,
+		off: off,
+		dst: stateio.LocalClientMappings(dstMaps),
+	}
+}
+
+func (r *remoteAsyncReader) Wait(cs []stateio.Completion, minCompletions int) ([]stateio.Completion, error) {
+	return stateio.CompletionChanWait(r.cmps, cs, minCompletions)
+}
+
+func (r *remoteAsyncReader) workerMain(ctx context.Context) {
+	defer r.workers.Done()
+	vr, isVec := r.src.(vecRemoteFile)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case sub := <-r.subs:
+			var done uint64
+			var doneErr error
+			if isVec {
+				bufs := make([][]byte, 0, 8)
+				for _, m := range sub.dst.Mappings {
+					bufs = append(bufs, m)
+				}
+				n, err := vr.ReadAtVec(ctx, sub.off, bufs)
+				done = uint64(n)
+				doneErr = err
+			} else {
+				off := sub.off
+				for _, dst := range sub.dst.Mappings {
+					n, err := r.src.ReadAt(dst, off)
+					off += int64(n)
+					done += uint64(n)
+					if err != nil {
+						doneErr = err
+						break
+					}
+				}
+			}
+			r.cmps <- stateio.Completion{
+				ID:  sub.id,
+				N:   done,
+				Err: doneErr,
+			}
+		}
+	}
 }
 
 // OpenWrite implements stateipc.AsyncFileServerImpl.OpenWrite. S5:
@@ -351,15 +477,11 @@ func (g *goferServer) writeStats() {
 	}
 }
 
-// writeFileNoFollow writes data to path with mode perm, refusing to follow a
-// symlink (or magic link) at path's final component, unlike os.WriteFile
-// (which happily follows a pre-existing symlink there). stats_path is an
-// actor-private path ateworker constructs (spec section 4:
-// "/run/ate-lazy/<uid>/stats.json"), but every other filesystem write this
-// unit makes - there are none other than this one, since OpenWrite always
-// errors (S5) - goes through openLocal's RESOLVE_NO_SYMLINKS discipline;
-// this closes the one place that didn't, for consistency with the rest of
-// this unit's stated filesystem hygiene bar.
+// writeFileNoFollow atomically writes data to path with mode perm, refusing to
+// follow a symlink (or magic link) at path's final component. It verifies path
+// itself is not a symlink first, writes a sibling temporary file with
+// RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS, checks Close(), and renames it
+// into place so readers never observe a partial/truncated stats file.
 func writeFileNoFollow(path string, data []byte, perm uint32) error {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
@@ -370,23 +492,49 @@ func writeFileNoFollow(path string, data []byte, perm uint32) error {
 	}
 	defer unix.Close(dirFD)
 
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			return fmt.Errorf("opening %q: %w (refusing to follow a symlink)", path, fs.ErrPermission)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return fmt.Errorf("opening %q: %w (not a regular file)", path, fs.ErrPermission)
+		}
+	} else if !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("stating %q: %w", path, mapOpenErr(err))
+	}
+
+	tmpBase := "." + base + ".tmp"
 	how := unix.OpenHow{
 		Flags:   unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC | unix.O_CLOEXEC,
 		Mode:    uint64(perm),
 		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 	}
-	fd, err := unix.Openat2(dirFD, base, &how)
+	fd, err := unix.Openat2(dirFD, tmpBase, &how)
 	if err != nil {
-		return fmt.Errorf("opening %q: %w", path, mapOpenErr(err))
+		return fmt.Errorf("opening temp %q: %w", tmpBase, mapOpenErr(err))
 	}
-	defer unix.Close(fd)
+	writeFailed := true
+	defer func() {
+		if writeFailed {
+			_ = unix.Unlinkat(dirFD, tmpBase, 0)
+		}
+	}()
 
 	for len(data) > 0 {
 		n, err := unix.Write(fd, data)
 		if err != nil {
+			_ = unix.Close(fd)
 			return fmt.Errorf("writing %q: %w", path, err)
 		}
 		data = data[n:]
 	}
+	if err := unix.Close(fd); err != nil {
+		return fmt.Errorf("closing %q: %w", path, err)
+	}
+	if err := unix.Renameat(dirFD, tmpBase, dirFD, base); err != nil {
+		return fmt.Errorf("renaming %q: %w", path, err)
+	}
+	writeFailed = false
 	return nil
 }

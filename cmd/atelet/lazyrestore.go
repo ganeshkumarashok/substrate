@@ -17,13 +17,18 @@ package main
 import (
 	"context"
 	"log/slog"
+	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/internal/pluginsocket"
+	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/pkg/sandboxclass"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/utils/lru"
 )
 
@@ -49,6 +54,16 @@ const lazyRestoreFailedCapacity = 1024
 // set after a lazy RestoreWorkload failure, so a transient worker hiccup
 // does not pin a snapshot to full restores forever.
 const lazyRestoreFailedTTL = time.Hour
+
+// lazyCloseTimeout bounds best-effort CloseReadSession calls made after
+// detaching from a canceled caller context so a stalled plugin cannot hold
+// the actor lock indefinitely.
+const lazyCloseTimeout = 5 * time.Second
+
+// defaultLazyRestoreMinBytes is the default minimum populated pages.img size
+// for lazy restore. Small snapshots restore faster on the bulk path without
+// demand-fault serialization overhead; 0 disables the threshold.
+const defaultLazyRestoreMinBytes int64 = 256 << 20
 
 // lazyFailedSet tracks snapshot UUIDs whose lazy restore recently failed on
 // this node (graceful degradation, spec section 5): the control plane's
@@ -95,18 +110,53 @@ func (s *lazyFailedSet) contains(snapshotUUID string) bool {
 	return true
 }
 
-// lazyRestoreEligible reports whether a restore may try the lazy path, per
-// spec section 5: the flag is on, the restore is not from a preserved local
-// snapshot (which already has pages.img on disk), the runtime restoring it
-// is gVisor (the only runtime with an ate-checkpointgofer sidecar), the
-// manifest recorded an index digest for pages.img, and this snapshot's lazy
-// restore has not failed recently on this node.
-func (s *Atelet) lazyRestoreEligible(directLocal bool, runtimeClass string, rec *sandboxAssetsRecord, snapshotUUID string) bool {
-	return s.lazyRestore &&
-		!directLocal &&
-		runtimeClass == sandboxclass.GVisor &&
-		rec.LazyIndexes[lazyRestoreFileName] != "" &&
-		!s.lazyFailed.contains(snapshotUUID)
+// lazyRestoreEligible reports whether a restore may try the lazy path:
+//   - --lazy-restore is enabled
+//   - the restore is not from a preserved local snapshot
+//   - the requested fidelity is MEMORY (downgrades to VOLUMES/ROOTFS must not
+//     pass lazy_restore even when the original manifest had an index)
+//   - the runtime class is gVisor
+//   - the snapshot is not a shared (golden/tag) snapshot when the node-local
+//     snapshotCache is enabled (so shared snapshots populate and hit local
+//     hard links instead of re-fetching pages.img remotely on every wake)
+//   - the manifest recorded an index digest for pages.img
+//   - populated pages.img size meets --lazy-restore-min-bytes (when both set)
+//   - this snapshot UUID has not recently failed lazy restore on this node.
+func (s *Atelet) lazyRestoreEligible(directLocal bool, fidelity ateletpb.SnapshotFidelity, durable *ateletpb.ObjectStorage, runtimeClass string, rec *sandboxAssetsRecord, snapshotUUID string) bool {
+	if !s.lazyRestore || directLocal {
+		return false
+	}
+	if fidelity != ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		return false
+	}
+	if runtimeClass != sandboxclass.GVisor {
+		return false
+	}
+	if s.snapshotCache != nil && durable.GetSharing() == ateletpb.SnapshotSharing_SNAPSHOT_SHARING_SHARED {
+		return false
+	}
+	if rec.LazyIndexes[lazyRestoreFileName] == "" {
+		return false
+	}
+	if s.lazyRestoreMinBytes > 0 {
+		if sz := rec.LazyFileSizes[lazyRestoreFileName]; sz > 0 && sz < s.lazyRestoreMinBytes {
+			return false
+		}
+	}
+	return !s.lazyFailed.contains(snapshotUUID)
+}
+
+// isLazySessionFallbackErr reports whether an OpenReadSession failure means
+// lazy restore is unavailable or saturated on this plugin (so atelet should
+// fall back to downloading pages.img in full before invoking the worker),
+// rather than an authorization or argument failure that must fail closed.
+func isLazySessionFallbackErr(err error) bool {
+	switch status.Code(err) {
+	case codes.Unimplemented, codes.ResourceExhausted, codes.Unavailable:
+		return true
+	default:
+		return false
+	}
 }
 
 // openLazyReadSession asks the object-store plugin to authorize a lazy
@@ -148,19 +198,64 @@ func (s *Atelet) openLazyReadSession(ctx context.Context, actor actorRef, snapsh
 	}, nil
 }
 
-// closeLazyReadSession ends a lazy restore's read session, best-effort: a
-// failure here only wastes the plugin's resources until the session's own
-// TTL elapses, never the restore itself, so it is logged rather than
-// returned. Closing an unknown or already-closed session succeeds, so this
-// is safe to call exactly once per session that openLazyReadSession opened,
-// from whichever failure path runs first.
+// closeLazyReadSession ends a lazy restore's read session, best-effort, under
+// a bounded timeout so a stalled plugin cannot hold the actor lock forever.
 func (s *Atelet) closeLazyReadSession(ctx context.Context, sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	if _, err := s.objectStorePlugin.CloseReadSession(ctx, &objectstore.CloseReadSessionRequest{SessionId: sessionID}); err != nil {
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lazyCloseTimeout)
+	defer cancel()
+	if _, err := s.objectStorePlugin.CloseReadSession(closeCtx, &objectstore.CloseReadSessionRequest{SessionId: sessionID}); err != nil {
 		slog.WarnContext(ctx, "failed to close lazy restore read session", slog.String("session_id", sessionID), slog.Any("err", err))
 	}
+}
+
+// recordActiveLazySession remembers the open lazy read session for actorUID
+// so Checkpoint and Terminate can revoke it immediately once the actor stops
+// using the old snapshot.
+func (s *Atelet) recordActiveLazySession(actorUID, sessionID string) {
+	if actorUID == "" || sessionID == "" {
+		return
+	}
+	s.activeLazyMu.Lock()
+	if s.activeLazySessions == nil {
+		s.activeLazySessions = make(map[string]string)
+	}
+	s.activeLazySessions[actorUID] = sessionID
+	s.activeLazyMu.Unlock()
+}
+
+// revokeActiveLazySession revokes and clears any active lazy read session
+// recorded for actorUID.
+func (s *Atelet) revokeActiveLazySession(ctx context.Context, actorUID string) {
+	if actorUID == "" {
+		return
+	}
+	s.activeLazyMu.Lock()
+	sessionID := s.activeLazySessions[actorUID]
+	delete(s.activeLazySessions, actorUID)
+	s.activeLazyMu.Unlock()
+	if sessionID != "" {
+		s.closeLazyReadSession(ctx, sessionID)
+	}
+}
+
+// allocatedFileBytes returns the populated on-disk byte count of path (using
+// 512-byte blocks for sparse files, capped at logical size), or logical size
+// when block metadata is unavailable. Returns 0 on stat error.
+func allocatedFileBytes(path string) int64 {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() <= 0 {
+		return 0
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
+		alloc := st.Blocks * 512
+		if alloc < fi.Size() {
+			return alloc
+		}
+	}
+	return fi.Size()
 }
 
 // withoutFile returns files with name removed, preserving order. Used to

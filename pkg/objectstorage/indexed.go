@@ -50,14 +50,29 @@ func (h *frameHookError) get() error {
 	return h.err
 }
 
+// ValidateLazyFrameSize checks a configured lazy-restore frame size: 0 selects
+// the 1 MiB default, otherwise it must be a power of two in [256 KiB, 8 MiB].
+func ValidateLazyFrameSize(frameSize int64) error {
+	if frameSize == 0 {
+		return nil
+	}
+	if frameSize < lazyMinFrameSize || frameSize > parZstdChunk {
+		return fmt.Errorf("lazy frame size %d must be between %d and %d bytes", frameSize, lazyMinFrameSize, parZstdChunk)
+	}
+	if frameSize&(frameSize-1) != 0 {
+		return fmt.Errorf("lazy frame size %d must be a power of two", frameSize)
+	}
+	return nil
+}
+
 // clampFrameSize applies SendFileIndexed's frameSize default and bounds: 1
-// MiB when unset, clamped to [parZstdMinChunk, parZstdChunk].
+// MiB when unset, clamped to [lazyMinFrameSize, parZstdChunk].
 func clampFrameSize(frameSize int64) int64 {
 	switch {
 	case frameSize <= 0:
 		return parZstdMinChunk
-	case frameSize < parZstdMinChunk:
-		return parZstdMinChunk
+	case frameSize < lazyMinFrameSize:
+		return lazyMinFrameSize
 	case frameSize > parZstdChunk:
 		return parZstdChunk
 	default:
@@ -209,10 +224,11 @@ func (u *Uploader) SendFileIndexed(ctx context.Context, url string, file *os.Fil
 	sf := &sparseFile{File: file, size: info.Size(), exts: exts, populated: populated}
 
 	buffers := uploadBufferMemory(u.client)
-	workers := min(int64(runtime.GOMAXPROCS(0)), max((u.budget.capacity-buffers)/parZstdWorkerMemory(chunk), 1))
+	memChunk := max(chunk, parZstdMinChunk)
+	workers := min(int64(runtime.GOMAXPROCS(0)), max((u.budget.capacity-buffers)/parZstdWorkerMemory(memChunk), 1))
 	workers = max(min(workers, populated/chunk+1), 1)
 	streamMax := sparseEncodedBound(populated, len(exts))
-	memory := streamBufferMemory(u.client, streamMax) + workers*parZstdWorkerMemory(chunk)
+	memory := streamBufferMemory(u.client, streamMax) + workers*parZstdWorkerMemory(memChunk)
 	if err := u.budget.reserved.Acquire(ctx, memory); err != nil {
 		return nil, fmt.Errorf("waiting for upload memory: %w", err)
 	}

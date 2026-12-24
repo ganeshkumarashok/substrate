@@ -123,6 +123,10 @@ type sandboxAssetsRecord struct {
 	// comes from the plugin's own response, not from anything read back off
 	// shared storage.
 	LazyIndexes map[string]string `json:"lazyIndexes,omitempty"`
+	// LazyFileSizes maps each lazily-indexed file name to its populated
+	// on-disk byte count at upload time, so atelet can apply
+	// --lazy-restore-min-bytes without probing object storage first.
+	LazyFileSizes map[string]int64 `json:"lazyFileSizes,omitempty"`
 }
 
 // ensureSandboxAssets stages every asset in the record under dstDir, named

@@ -27,6 +27,7 @@ import (
 	"go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/pkg/objectstorage"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -77,18 +78,42 @@ func (p *NodePlugin) OpenReadSession(ctx context.Context, req *objectstore.OpenR
 	}
 
 	tr := p.begin(req.GetActorJwt())
-	probeKey := keys[objects[0]]
-	var totalBytes int64
-	var totalKnown bool
-	if err := tr.do(ctx, func(client objectstorage.ObjectStorage, _ *objectstorage.Uploader) error {
-		size, known, err := probeReadAccess(ctx, client, bucket, probeKey)
-		totalBytes, totalKnown = size, known
-		return err
-	}); err != nil {
-		return nil, toStatus(err)
+	// Probe all requested objects in parallel so sizing additional objects
+	// (.zidx alongside .zstd) never adds extra serial round trips on the
+	// restore critical path. Only objects[0]'s probe is fatal (authorizing
+	// read access to the snapshot); errors on objects[1:] degrade only to the
+	// fallback byte budget.
+	sizes := make([]int64, len(objects))
+	known := make([]bool, len(objects))
+	var firstErr error
+	var probeGroup errgroup.Group
+	for i, name := range objects {
+		i, key := i, keys[name]
+		probeGroup.Go(func() error {
+			var size int64
+			var ok bool
+			err := tr.do(ctx, func(client objectstorage.ObjectStorage, _ *objectstorage.Uploader) error {
+				s, k, perr := probeReadAccess(ctx, client, bucket, key)
+				size, ok = s, k
+				return perr
+			})
+			if err != nil {
+				if i == 0 {
+					firstErr = err
+				}
+				return nil
+			}
+			sizes[i] = size
+			known[i] = ok
+			return nil
+		})
+	}
+	_ = probeGroup.Wait()
+	if firstErr != nil {
+		return nil, toStatus(firstErr)
 	}
 	knownObjectBytes := int64(unknownObjectBytes)
-	if sum, ok := sumRemainingObjectSizes(ctx, tr, bucket, keys, objects[1:], totalBytes, totalKnown); ok {
+	if sum, ok := sumKnownObjectSizes(sizes, known); ok {
 		knownObjectBytes = sum
 	}
 
@@ -241,41 +266,11 @@ func probeReadAccess(ctx context.Context, client objectstorage.ObjectStorage, bu
 	return 0, false, nil
 }
 
-// sumRemainingObjectSizes extends firstSize/firstKnown — what OpenReadSession
-// already learned about objects[0] from authorizing it (probeReadAccess) —
-// across the rest of the session's objects (objects[1:] in the caller; named
-// rest here), so the per-session byte budget can be the tight, size-derived
-// one (spec 3.2: "3 x Σ object sizes once known") rather than always the flat
-// fallback. It reports (sum, true) only if every object's size was learned
-// and the running sum never overflowed int64; otherwise (whatever sum reached,
-// false), which session.go's sizedByteBudget treats identically to "unknown"
-// regardless of how far the sum got.
-//
-// Unlike the first object's probe, a problem probing any of these — the
-// object does not exist yet, this particular response did not carry a size,
-// a transient backend error — is not fatal to OpenReadSession: it only costs
-// the tighter budget, not the session. That keeps OpenReadSession's
-// authorization contract exactly what it was before this change (checked
-// against the first requested object only; see probeReadAccess's doc
-// comment), while still getting the tighter budget in the only case a real
-// lazy restore is ever in: the manifest that named this index was written
-// only once every one of its objects (pages.img.zstd, pages.img.zidx)
-// already existed, so every probe here succeeds in production.
-func sumRemainingObjectSizes(ctx context.Context, tr *transfer, bucket string, keys map[string]string, rest []string, firstSize int64, firstKnown bool) (sum int64, ok bool) {
-	if !firstKnown {
-		return 0, false
-	}
-	sum = firstSize
-	for _, name := range rest {
-		key := keys[name]
-		var size int64
-		var known bool
-		err := tr.do(ctx, func(client objectstorage.ObjectStorage, _ *objectstorage.Uploader) error {
-			s, k, perr := probeReadAccess(ctx, client, bucket, key)
-			size, known = s, k
-			return perr
-		})
-		if err != nil || !known {
+// sumKnownObjectSizes sums sizes when every object's size was reported and
+// addition never overflows int64.
+func sumKnownObjectSizes(sizes []int64, known []bool) (sum int64, ok bool) {
+	for i, size := range sizes {
+		if !known[i] {
 			return 0, false
 		}
 		next, overflowed := addSizesChecked(sum, size)
@@ -284,7 +279,7 @@ func sumRemainingObjectSizes(ctx context.Context, tr *transfer, bucket string, k
 		}
 		sum = next
 	}
-	return sum, true
+	return sum, len(sizes) > 0
 }
 
 // addSizesChecked adds two non-negative sizes, reporting overflow instead of

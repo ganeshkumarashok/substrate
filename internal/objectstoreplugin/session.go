@@ -84,10 +84,13 @@ const (
 	// sessionConcurrency is the per-session cap on reads in flight (spec: 32).
 	sessionConcurrency = 32
 
-	// maxOpenSessions and maxInFlightReads are the plugin-wide caps (spec:
-	// "Global caps: ≤ 256 sessions, ≤ 128 in-flight reads").
-	maxOpenSessions  = 256
-	maxInFlightReads = 128
+	// maxOpenSessions, maxInFlightReads, and defaultMaxInFlightBytes are the
+	// plugin-wide caps (spec: ≤ 256 sessions, ≤ 128 in-flight reads, and an
+	// aggregate in-flight buffer budget of 256 MiB so concurrent 16 MiB reads
+	// cannot allocate 2 GiB in the plugin container).
+	maxOpenSessions         = 256
+	maxInFlightReads        = 128
+	defaultMaxInFlightBytes = 256 << 20
 )
 
 // Sentinel errors acquireRead and the session table return. The read server
@@ -140,10 +143,12 @@ type session struct {
 	// back out (or DELETE would never actually take effect against a session
 	// still being read), and that a second close attempt is refused (S6:
 	// uniform refusal), instead of succeeding again.
-	closed      bool
-	inFlight    int
-	bytesServed int64
-	byteBudget  int64
+	closed        bool
+	revoked       bool
+	inFlight      int
+	bytesReserved int64
+	bytesServed   int64
+	byteBudget    int64
 }
 
 // sessionTable holds every open read session. The zero value is not usable;
@@ -151,32 +156,33 @@ type session struct {
 // with a fake now and shorter timeouts to exercise expiry and idling without
 // sleeping.
 type sessionTable struct {
-	mu       sync.Mutex
-	byID     map[string]*session
-	inFlight int
+	mu            sync.Mutex
+	byID          map[string]*session
+	inFlight      int
+	inFlightBytes int64
 
-	now         func() time.Time
-	idleTimeout time.Duration
-	// deleteGrace is how long a closed session stays reachable for reads
-	// (closeLocked); see defaultDeleteGrace.
-	deleteGrace time.Duration
-	byteBudget  int64
-	concurrency int
-	maxSessions int
-	maxInFlight int
+	now              func() time.Time
+	idleTimeout      time.Duration
+	deleteGrace      time.Duration
+	byteBudget       int64
+	concurrency      int
+	maxSessions      int
+	maxInFlight      int
+	maxInFlightBytes int64
 }
 
 // newSessionTable returns a table with the spec's defaults.
 func newSessionTable() *sessionTable {
 	return &sessionTable{
-		byID:        map[string]*session{},
-		now:         time.Now,
-		idleTimeout: defaultIdleTimeout,
-		deleteGrace: defaultDeleteGrace,
-		byteBudget:  defaultByteBudget,
-		concurrency: sessionConcurrency,
-		maxSessions: maxOpenSessions,
-		maxInFlight: maxInFlightReads,
+		byID:             map[string]*session{},
+		now:              time.Now,
+		idleTimeout:      defaultIdleTimeout,
+		deleteGrace:      defaultDeleteGrace,
+		byteBudget:       defaultByteBudget,
+		concurrency:      sessionConcurrency,
+		maxSessions:      maxOpenSessions,
+		maxInFlight:      maxInFlightReads,
+		maxInFlightBytes: defaultMaxInFlightBytes,
 	}
 }
 
@@ -253,15 +259,22 @@ func (t *sessionTable) openSession(bucket string, objectKeys map[string]string, 
 	return id, capability, nil
 }
 
-// closeByID marks a session closed, the way CloseReadSession does over the
-// plugin's already-authenticated node socket: no capability is presented or
-// needed there, and marking an unknown or already-closed session is not an
-// error (idempotent, like every other RPC this plugin serves). See
-// closeLocked for what "closed" means: the row is not removed outright.
+// closeByID revokes a session immediately over the plugin's trusted node
+// socket (CloseReadSession from atelet on restore failure, checkpoint, or
+// terminate): new reads are refused at once while any already-admitted
+// in-flight reads drain cleanly. Idempotent for unknown or closed IDs.
 func (t *sessionTable) closeByID(id string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.closeLocked(id)
+	s, ok := t.byID[id]
+	if !ok {
+		return
+	}
+	s.closed = true
+	s.revoked = true
+	if s.inFlight == 0 {
+		delete(t.byID, id)
+	}
 }
 
 // closeWithCapability closes a session only if id is open and not already
@@ -276,7 +289,7 @@ func (t *sessionTable) closeWithCapability(id string, capability []byte) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s, ok := t.byID[id]
-	if !ok || s.closed || !validCapability(s.capabilityHash, capability) {
+	if !ok || s.closed || s.revoked || !validCapability(s.capabilityHash, capability) {
 		return false
 	}
 	t.closeLocked(id)
@@ -284,15 +297,7 @@ func (t *sessionTable) closeWithCapability(id string, capability []byte) bool {
 }
 
 // closeLocked marks id closed and brings its idle deadline in to at most
-// t.deleteGrace from now, but never pushes it back out: a session already due
-// to idle out sooner (or past its idle deadline or expiry already) keeps that
-// sooner time, so DELETE always only shortens a session's remaining life
-// (spec 3.2: "idle timeout 60 s after DELETE"). The row itself is left for
-// acquireRead and reapLocked to drop once that deadline passes, so a read
-// already racing the DELETE (or one merely issued moments after it) still
-// succeeds instead of 404ing. A missing id is a no-op: closeByID and
-// closeWithCapability are each idempotent on their own terms. t.mu must be
-// held.
+// t.deleteGrace from now, never lengthening it. t.mu must be held.
 func (t *sessionTable) closeLocked(id string) {
 	s, ok := t.byID[id]
 	if !ok {
@@ -304,24 +309,22 @@ func (t *sessionTable) closeLocked(id string) {
 	}
 }
 
-// acquireRead validates id, capability and object against the session table
-// and, if they check out and the session has room, reserves n bytes of its
-// budget and one concurrency slot (both session-local and plugin-wide) and
-// returns the session and a release func the caller must call exactly once
-// when the read is done, success or not. Every rejection before the object
-// lookup is errSessionNotFound, on purpose: an unknown id, an expired or
-// idled-out session (including one past the grace period closeLocked brought
-// its idle deadline in to), and a capability that does not hash to the stored
-// value are indistinguishable to the caller (S6). A session marked closed but
-// still inside that grace period is not rejected here at all: it is read like
-// any other open session, just one whose idle deadline a success below does
-// not extend.
-func (t *sessionTable) acquireRead(id string, capability []byte, object string, n int64) (*session, func(), error) {
+// acquireRead validates id, capability, and object against the session table
+// and, if they check out and the session and server have capacity, reserves n
+// bytes of the session budget and the plugin-wide in-flight byte budget plus
+// one concurrency slot. The returned release func must be called once when the
+// read finishes: pass succeeded=true once backend bytes were fetched to commit
+// the reserved bytes into bytesServed and refresh idleDeadline; pass
+// succeeded=false on backend failure to refund the reserved bytes without
+// extending idleDeadline.
+func (t *sessionTable) acquireRead(id string, capability []byte, object string, n int64) (*session, func(succeeded bool), error) {
 	now := t.now()
 	t.mu.Lock()
 	s, ok := t.byID[id]
-	if ok && (!now.Before(s.expiry) || !now.Before(s.idleDeadline)) {
-		delete(t.byID, id)
+	if ok && (s.revoked || !now.Before(s.expiry) || !now.Before(s.idleDeadline)) {
+		if s.inFlight == 0 {
+			delete(t.byID, id)
+		}
 		ok = false
 	}
 	if ok && !validCapability(s.capabilityHash, capability) {
@@ -335,43 +338,56 @@ func (t *sessionTable) acquireRead(id string, capability []byte, object string, 
 		t.mu.Unlock()
 		return nil, nil, errSessionNotFound
 	}
-	if t.inFlight >= t.maxInFlight || s.inFlight >= t.concurrency {
+	if n < 0 {
+		t.mu.Unlock()
+		return nil, nil, errSessionBudget
+	}
+	maxBytes := t.maxInFlightBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxInFlightBytes
+	}
+	if t.inFlight >= t.maxInFlight || s.inFlight >= t.concurrency || t.inFlightBytes > maxBytes-n {
 		t.mu.Unlock()
 		return nil, nil, errSessionOverload
 	}
-	if n < 0 || s.bytesServed > s.byteBudget-n {
+	if s.bytesServed > s.byteBudget-n || s.bytesReserved > s.byteBudget-s.bytesServed-n {
 		t.mu.Unlock()
 		return nil, nil, errSessionBudget
 	}
 	s.inFlight++
 	t.inFlight++
-	s.bytesServed += n
-	if !s.closed {
-		s.idleDeadline = now.Add(t.idleTimeout)
-	}
+	t.inFlightBytes += n
+	s.bytesReserved += n
 	t.mu.Unlock()
 
 	var once sync.Once
-	release := func() {
+	release := func(succeeded bool) {
 		once.Do(func() {
 			t.mu.Lock()
 			s.inFlight--
 			t.inFlight--
+			t.inFlightBytes -= n
+			s.bytesReserved -= n
+			if succeeded {
+				s.bytesServed += n
+				if !s.closed && !s.revoked {
+					s.idleDeadline = t.now().Add(t.idleTimeout)
+				}
+			}
+			if s.inFlight == 0 && (s.revoked || !t.now().Before(s.expiry) || !t.now().Before(s.idleDeadline)) {
+				delete(t.byID, id)
+			}
 			t.mu.Unlock()
 		})
 	}
 	return s, release, nil
 }
 
-// reapLocked drops sessions that are expired or idled out (including one
-// closeLocked marked closed, once its shortened grace-period deadline passes)
-// and have no read in flight. Called opportunistically from openSession so a
-// long-lived plugin does not lose its session budget to callers that vanish
-// without closing (a crashed gofer, a killed worker pod); acquireRead also reaps the
-// one row it looks at. t.mu must be held.
+// reapLocked drops sessions that are revoked, expired, or idled out and have
+// no read in flight. t.mu must be held.
 func (t *sessionTable) reapLocked(now time.Time) {
 	for id, s := range t.byID {
-		if s.inFlight == 0 && (!now.Before(s.expiry) || !now.Before(s.idleDeadline)) {
+		if s.inFlight == 0 && (s.revoked || !now.Before(s.expiry) || !now.Before(s.idleDeadline)) {
 			delete(t.byID, id)
 		}
 	}

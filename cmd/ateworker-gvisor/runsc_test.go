@@ -412,52 +412,52 @@ func TestRestoreCommandDefaultUnchanged(t *testing.T) {
 	r := &runsc{path: "/usr/bin/runsc", actorUID: "test-actor-123", actorDirs: testActorDirs, flags: mustFlagStore(t)}
 	checkpointDir := "/node/actors/test-actor-123/checkpoints/snap-1"
 
-	got := r.restoreCommand(context.Background(), "app", checkpointDir)
+	got := r.restoreCommand(context.Background(), "app", checkpointDir, nil)
 	want := r.command(context.Background(), r.restoreArgs("app", checkpointDir))
 	if !slices.Equal(got.Args, want.Args) {
 		t.Errorf("restoreCommand args = %v, want %v", got.Args, want.Args)
 	}
 	if !slices.Equal(got.Env, want.Env) {
-		t.Errorf("restoreCommand env = %v, want %v (no restoreEnv set)", got.Env, want.Env)
+		t.Errorf("restoreCommand env = %v, want %v (no extraEnv set)", got.Env, want.Env)
 	}
 }
 
-// TestRestoreCommandCarriesRestoreEnv: restoreEnv reaches cmd.Env exactly
-// once each, with no ambiguous duplicate even when this process's own
-// environment already carries a stale value for one of the two keys.
-func TestRestoreCommandCarriesRestoreEnv(t *testing.T) {
+// TestRestoreCommandCarriesExtraEnvOnlyForThatCall verifies that extraEnv
+// reaches cmd.Env only for the single sandbox restore call that passes it,
+// never for app subcontainer restores or other commands, and strips any stale
+// inherited lazy-restore env vars from the parent environment (SEC-1).
+func TestRestoreCommandCarriesExtraEnvOnlyForThatCall(t *testing.T) {
 	t.Setenv("GVISOR_SIDECAR_BINARIES_DIR", "/stale/leftover")
+	t.Setenv("ATE_LAZY_RESTORE", `{"capability":"stale"}`)
 	r := &runsc{
 		path: "/usr/bin/runsc", actorUID: "test-actor-123", actorDirs: testActorDirs, flags: mustFlagStore(t),
-		restoreEnv: []string{
-			"GVISOR_SIDECAR_BINARIES_DIR=/run/ate-lazy/test-actor-123/sidecars",
-			`ATE_LAZY_RESTORE={"v":1}`,
-		},
 	}
-	cmd := r.restoreCommand(context.Background(), "app", "/checkpoints/snap-1")
-
-	for _, want := range r.restoreEnv {
-		if n := countEnv(cmd.Env, want); n != 1 {
-			t.Errorf("cmd.Env has %d copies of %q, want 1 (env: %v)", n, want, cmd.Env)
+	extra := []string{
+		"GVISOR_SIDECAR_BINARIES_DIR=/run/ate-lazy/test-actor-123/exec-1/sidecars",
+		`ATE_LAZY_RESTORE={"v":1}`,
+	}
+	sandboxCmd := r.restoreCommand(context.Background(), "_sandbox", "/checkpoints/snap-1", extra)
+	for _, want := range extra {
+		if n := countEnv(sandboxCmd.Env, want); n != 1 {
+			t.Errorf("sandbox cmd.Env has %d copies of %q, want 1", n, want)
 		}
 	}
-	if n := countEnvKey(cmd.Env, "GVISOR_SIDECAR_BINARIES_DIR"); n != 1 {
-		t.Errorf("cmd.Env has %d entries for GVISOR_SIDECAR_BINARIES_DIR, want 1 (env: %v)", n, cmd.Env)
+	if n := countEnvKey(sandboxCmd.Env, "GVISOR_SIDECAR_BINARIES_DIR"); n != 1 {
+		t.Errorf("sandbox cmd.Env has %d entries for GVISOR_SIDECAR_BINARIES_DIR, want 1", n)
 	}
-}
+	if n := countEnvKey(sandboxCmd.Env, "ATE_LAZY_RESTORE"); n != 1 {
+		t.Errorf("sandbox cmd.Env has %d entries for ATE_LAZY_RESTORE, want 1", n)
+	}
 
-// TestRestoreCommandNeverReachesOtherCommands: restoreEnv only ever affects
-// restoreCommand/cmdRestore - buildArgs-based commands for every other
-// subcommand get none of it, confirmed here by checking the plain command
-// path those other cmd* methods use is untouched by restoreEnv.
-func TestRestoreCommandNeverReachesOtherCommands(t *testing.T) {
-	r := &runsc{
-		path: "/usr/bin/runsc", actorUID: "test-actor-123", actorDirs: testActorDirs, flags: mustFlagStore(t),
-		restoreEnv: []string{"GVISOR_SIDECAR_BINARIES_DIR=/run/ate-lazy/test-actor-123/sidecars"},
+	// App subcontainer restore passes nil extraEnv and must receive neither key.
+	appCmd := r.restoreCommand(context.Background(), "app", "/checkpoints/snap-1", nil)
+	if countEnvKey(appCmd.Env, "ATE_LAZY_RESTORE") != 0 || countEnvKey(appCmd.Env, "GVISOR_SIDECAR_BINARIES_DIR") != 0 {
+		t.Errorf("app subcontainer restore cmd.Env leaked lazy restore env: %v", appCmd.Env)
 	}
+
 	other := r.command(context.Background(), r.buildArgs("start", "app"))
-	if countEnvKey(other.Env, "GVISOR_SIDECAR_BINARIES_DIR") != 0 {
-		t.Errorf("a non-restore command's env carries GVISOR_SIDECAR_BINARIES_DIR: %v", other.Env)
+	if countEnvKey(other.Env, "ATE_LAZY_RESTORE") != 0 || countEnvKey(other.Env, "GVISOR_SIDECAR_BINARIES_DIR") != 0 {
+		t.Errorf("non-restore cmd.Env leaked lazy restore env: %v", other.Env)
 	}
 }
 

@@ -144,9 +144,10 @@ var (
 	snapshotReportWorkers     = pflag.Int("snapshot-report-workers", snapshottracker.DefaultReportWorkers, "How many background snapshot state reports atelet runs at once.")
 	snapshotReportGiveUpAfter = pflag.Duration("snapshot-report-give-up-after", snapshottracker.DefaultReportGiveUpAfter, "How long after a background upload or detach atelet keeps retrying a failed snapshot state report before giving up on it.")
 
-	snapshotLazyIndex     = pflag.Bool("snapshot-lazy-index", false, "On upload, ask the object-store plugin to also build a random-access index for pages.img, recording its digest in the snapshot manifest. A plugin that does not support indexing is not an error: the upload still succeeds, with no index recorded.")
-	lazyRestore           = pflag.Bool("lazy-restore", false, "Restore pages.img lazily, through ate-checkpointgofer, when the restore is not from a preserved local snapshot, the runtime is gVisor, the snapshot manifest has an index for pages.img, and the object-store plugin supports lazy-restore read sessions. Otherwise restores are unchanged.")
+	snapshotLazyIndex     = pflag.Bool("snapshot-lazy-index", false, "On upload, ask the object-store plugin to also build a random-access index for pages.img, recording its digest in the snapshot manifest. Also enabled implicitly when --lazy-restore is set.")
+	lazyRestore           = pflag.Bool("lazy-restore", false, "Restore pages.img lazily, through ate-checkpointgofer, when the restore is not from a preserved local snapshot, requested fidelity is MEMORY, the runtime is gVisor, the snapshot is not a cached shared snapshot, its manifest has an index for pages.img, and populated size meets --lazy-restore-min-bytes. Otherwise restores are unchanged.")
 	lazyRestoreSessionTTL = pflag.Duration("lazy-restore-session-ttl", defaultLazyRestoreSessionTTL, fmt.Sprintf("How long a lazy restore's read session may stay open on the object-store plugin. Clamped to %v.", maxLazyRestoreSessionTTL))
+	lazyRestoreMinBytes   = pflag.Int64("lazy-restore-min-bytes", defaultLazyRestoreMinBytes, "Minimum populated pages.img size in bytes to use lazy restore; smaller snapshots use the bulk path. Set to 0 to allow lazy restore at any size.")
 )
 
 // defaultLazyRestoreSessionTTL and maxLazyRestoreSessionTTL bound
@@ -472,6 +473,7 @@ func main() {
 		*lazyRestore,
 		*lazyRestoreSessionTTL,
 	)
+	wmService.lazyRestoreMinBytes = *lazyRestoreMinBytes
 	store.s = wmService
 	snapshots.Start()
 	go systemInfoVolumes.run(ctx)
@@ -678,11 +680,14 @@ func validateSnapshotDelayFlags() error {
 // fast and say so), and past the maximum a session could never last as long
 // as configured.
 func validateLazyRestoreFlags() error {
-	if *lazyRestoreSessionTTL <= 0 {
-		return fmt.Errorf("--lazy-restore-session-ttl %v must be > 0", *lazyRestoreSessionTTL)
+	if *lazyRestoreSessionTTL < time.Second {
+		return fmt.Errorf("--lazy-restore-session-ttl %v must be >= 1s", *lazyRestoreSessionTTL)
 	}
 	if *lazyRestoreSessionTTL > maxLazyRestoreSessionTTL {
 		return fmt.Errorf("--lazy-restore-session-ttl %v must not exceed %v", *lazyRestoreSessionTTL, maxLazyRestoreSessionTTL)
+	}
+	if *lazyRestoreMinBytes < 0 {
+		return fmt.Errorf("--lazy-restore-min-bytes %d must be >= 0", *lazyRestoreMinBytes)
 	}
 	return nil
 }
@@ -809,9 +814,15 @@ type Atelet struct {
 	lazyRestore bool
 	// lazyRestoreSessionTTL is --lazy-restore-session-ttl.
 	lazyRestoreSessionTTL time.Duration
+	// lazyRestoreMinBytes is --lazy-restore-min-bytes (0 = no threshold).
+	lazyRestoreMinBytes int64
 	// lazyFailed tracks snapshots whose lazy restore recently failed on this
 	// node, so a retry restores fully instead (see lazyRestoreEligible).
 	lazyFailed *lazyFailedSet
+	// activeLazySessions maps actorUID to the open plugin read session ID so
+	// Checkpoint and Terminate can revoke it immediately.
+	activeLazyMu       sync.Mutex
+	activeLazySessions map[string]string
 }
 
 // defaultCheckpointTimeout bounds a Checkpoint once it detaches from the
@@ -1233,6 +1244,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	dPersist = time.Since(tPersist)
 
 	tCleanup := time.Now()
+	s.revokeActiveLazySession(opCtx, actorUID)
 	err = s.cleanUpAfterCheckpoint(opCtx, req, state.GetLatestLocal() != nil)
 	dCleanup = time.Since(tCleanup)
 	if err != nil {
@@ -1470,7 +1482,7 @@ func (s *Atelet) uploadExternalCheckpoint(ctx context.Context, req *ateletpb.Che
 // snapshot cannot go lazy.
 func (s *Atelet) uploadSnapshot(ctx context.Context, actor actorRef, uri resources.SnapshotURI, srcDir string, rec *sandboxAssetsRecord, opts ...grpc.CallOption) error {
 	var indexFiles []string
-	if s.snapshotLazyIndex && rec.SandboxClass == sandboxclass.GVisor && slices.Contains(rec.SnapshotFiles, lazyRestoreFileName) {
+	if (s.snapshotLazyIndex || s.lazyRestore) && rec.SandboxClass == sandboxclass.GVisor && slices.Contains(rec.SnapshotFiles, lazyRestoreFileName) {
 		indexFiles = []string{lazyRestoreFileName}
 	}
 	indexSHA256, err := s.uploadSnapshotFilesIndexed(ctx, actor, uri.String(), srcDir, rec.SnapshotFiles, indexFiles, opts...)
@@ -1483,6 +1495,9 @@ func (s *Atelet) uploadSnapshot(ctx context.Context, actor actorRef, uri resourc
 	remote.BootID = ""
 	if digest, ok := indexSHA256[lazyRestoreFileName]; ok {
 		remote.LazyIndexes = map[string]string{lazyRestoreFileName: hex.EncodeToString(digest)}
+		if sz := allocatedFileBytes(filepath.Join(srcDir, lazyRestoreFileName)); sz > 0 {
+			remote.LazyFileSizes = map[string]int64{lazyRestoreFileName: sz}
+		}
 	}
 	manifest, err := json.Marshal(&remote)
 	if err != nil {
@@ -1847,42 +1862,25 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// The snapshot kind is recorded once the manifest has been read.
 	op.kind = restoreSnapshotKind(directLocal, sandboxRec)
 
-	// Decide whether this restore reads pages.img lazily (spec section 5).
-	// Only emit the restore_mode label at all when --lazy-restore is on, so
-	// that leaving it off leaves every metric and log exactly as it was
-	// before this feature existed.
+	// Revoke any stale lazy read session from an earlier activation of this
+	// actor before starting a new restore.
+	s.revokeActiveLazySession(ctx, actorUID)
+
+	// Decide whether this restore tries the lazy path. Only emit restore_mode
+	// when --lazy-restore is enabled. OpenReadSession runs inside the download
+	// errgroup below, overlapping with downloading checkpoint.img/pages_meta.img
+	// and preparing sandbox assets/OCI bundles so its backend probe never adds
+	// a serial RTT before them.
 	var lazy *ateworkerpb.LazyRestore
 	if s.lazyRestore {
 		op.restoreMode = ateattr.RestoreModeFull
 	}
-	if s.lazyRestoreEligible(directLocal, runtimeRec.SandboxClass, sandboxRec, req.GetSnapshot().GetSnapshotUuid()) {
-		var sessionErr error
-		lazy, sessionErr = s.openLazyReadSession(ctx, actor, durable.GetSnapshotUri(), s.lazyRestoreSessionTTL, sandboxRec.LazyIndexes[lazyRestoreFileName])
-		switch {
-		case sessionErr == nil:
-			op.restoreMode = ateattr.RestoreModeLazy
-		case status.Code(sessionErr) == codes.Unimplemented:
-			// The plugin does not support lazy-restore read sessions
-			// (spec section 3.1): fall back to today's full restore,
-			// which downloads pages.img like every other file below.
-			slog.InfoContext(ctx, "object-store plugin does not support lazy restore; restoring in full",
-				slog.Any("actor", actorRef))
-		default:
-			return nil, fmt.Errorf("while opening lazy restore read session: %w", sessionErr)
+	wantLazy := s.lazyRestoreEligible(directLocal, req.GetSnapshot().GetFidelity(), durable, runtimeRec.SandboxClass, sandboxRec, req.GetSnapshot().GetSnapshotUuid())
+	defer func() {
+		if err != nil && lazy != nil {
+			s.closeLazyReadSession(ctx, lazy.GetSessionId())
 		}
-	}
-	if lazy != nil {
-		// Close the session on any failure from here on (S1, S7): a
-		// capability that outlives its restore is pure liability. A
-		// successful return means RestoreWorkload accepted the session;
-		// the worker (or a crash of this actor later) is then what closes
-		// it, not atelet.
-		defer func() {
-			if err != nil {
-				s.closeLazyReadSession(context.WithoutCancel(ctx), lazy.GetSessionId())
-			}
-		}()
-	}
+	}()
 
 	var registration *registeredActor
 	// Undo the Register if the restore fails. The errgroup join below happens
@@ -1893,11 +1891,8 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		}
 	}()
 
-	// Download the memory snapshot and prepare the sandbox assets + OCI bundle
-	// CONCURRENTLY. They are independent — only the final worker.RestoreWorkload
-	// needs both — so overlapping the GCS download (~0.5s warm) with the asset
-	// fetch + image unpack hides whichever leg is shorter, and on a cold node
-	// (uncached assets + image, ~2.5s unpack) that overlap is large.
+	// Download the memory snapshot (or small metadata + open lazy read session)
+	// and prepare the sandbox assets + OCI bundle CONCURRENTLY.
 	var assetPaths map[string]string
 	var containerSpecs []*ateworkerpb.ContainerSpec
 	// One per leg: a single field written from both goroutines would race.
@@ -1917,18 +1912,46 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 			// readLocalSnapshot checked; no staging.
 			return nil
 		}
-		// Cache-eligible only when the control plane declared the snapshot
-		// shared; how a hit is served depends on the sandbox class that
-		// consumes it, the one the request resolved, which is what runs the
-		// restored workload.
 		mode := snapshotCacheMode(durable, cacheModeFor(runtimeRec.SandboxClass))
-		files := sandboxRec.SnapshotFiles
-		if lazy != nil {
-			// pages.img is read lazily through ate-checkpointgofer instead;
-			// every other file keeps today's cache rules (spec section 5).
-			files = withoutFile(files, lazyRestoreFileName)
+		if !wantLazy {
+			return s.downloadExternalCheckpoint(gctx, actor, durable.GetSnapshotUri(), checkpointDir, sandboxRec.SnapshotFiles, mode)
 		}
-		return s.downloadExternalCheckpoint(gctx, actor, durable.GetSnapshotUri(), checkpointDir, files, mode)
+		// Run OpenReadSession concurrently with downloading the non-page
+		// checkpoint files. If OpenReadSession reports lazy restore
+		// unavailable/saturated, download pages.img here before invoking the
+		// worker so the restore still completes in full without crashing.
+		var (
+			openedLazy *ateworkerpb.LazyRestore
+			sessionErr error
+			metaErr    error
+			dlGroup    errgroup.Group
+		)
+		dlGroup.Go(func() error {
+			openedLazy, sessionErr = s.openLazyReadSession(gctx, actor, durable.GetSnapshotUri(), s.lazyRestoreSessionTTL, sandboxRec.LazyIndexes[lazyRestoreFileName])
+			return nil
+		})
+		dlGroup.Go(func() error {
+			metaErr = s.downloadExternalCheckpoint(gctx, actor, durable.GetSnapshotUri(), checkpointDir, withoutFile(sandboxRec.SnapshotFiles, lazyRestoreFileName), mode)
+			return nil
+		})
+		_ = dlGroup.Wait()
+		if sessionErr == nil {
+			lazy = openedLazy
+			op.restoreMode = ateattr.RestoreModeLazy
+			return metaErr
+		}
+		if isLazySessionFallbackErr(sessionErr) {
+			slog.InfoContext(gctx, "lazy restore read session unavailable; falling back to full download",
+				slog.Any("actor", actorRef), slog.Any("err", sessionErr))
+			if metaErr != nil {
+				return metaErr
+			}
+			if slices.Contains(sandboxRec.SnapshotFiles, lazyRestoreFileName) {
+				return s.downloadExternalCheckpoint(gctx, actor, durable.GetSnapshotUri(), checkpointDir, []string{lazyRestoreFileName}, mode)
+			}
+			return nil
+		}
+		return fmt.Errorf("while opening lazy restore read session: %w", sessionErr)
 	})
 	g.Go(func() (err error) {
 		defer func() { prepErr = err }()
@@ -2017,6 +2040,10 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 				slog.Any("actor", actorRef), slog.String("snapshot_uuid", req.GetSnapshot().GetSnapshotUuid()), slog.Any("err", err))
 		}
 		return nil, s.boundRetryableRestoreError(actorUID, req.GetSnapshot().GetSnapshotUuid(), workerRestoreError(ctx, err))
+	}
+
+	if lazy != nil {
+		s.recordActiveLazySession(actorUID, lazy.GetSessionId())
 	}
 
 	return &ateletpb.RestoreResponse{WorkerEpoch: workerResp.GetWorkerEpoch()}, nil
@@ -2182,6 +2209,7 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 	if err := s.terminateWorkloadOnWorker(ctx, req, actorRef, actorUID); err != nil {
 		return nil, err
 	}
+	s.revokeActiveLazySession(ctx, actorUID)
 
 	// Deregister after teardown succeeds
 	s.systemInfoVolumes.Deregister(actorUID)

@@ -29,6 +29,7 @@ import (
 
 	"go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
+	"go.ate.dev/substrate/cmd/atelet/internal/filecache"
 	"go.ate.dev/substrate/cmd/atelet/internal/snapshottracker"
 	"go.ate.dev/substrate/internal/ateattr"
 	"go.ate.dev/substrate/internal/objectstoreplugin"
@@ -102,14 +103,19 @@ func TestLazyRestoreEligible(t *testing.T) {
 		name         string
 		lazyFlag     bool
 		directLocal  bool
+		fidelity     ateletpb.SnapshotFidelity
+		sharing      ateletpb.SnapshotSharing
+		withCache    bool
 		runtimeClass string
 		rec          *sandboxAssetsRecord
+		minBytes     int64
 		failedMark   bool
 		want         bool
 	}{
 		{
 			name:         "eligible",
 			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 			runtimeClass: "gvisor",
 			rec:          baseRec(),
 			want:         true,
@@ -117,6 +123,7 @@ func TestLazyRestoreEligible(t *testing.T) {
 		{
 			name:         "flag off",
 			lazyFlag:     false,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 			runtimeClass: "gvisor",
 			rec:          baseRec(),
 			want:         false,
@@ -125,13 +132,65 @@ func TestLazyRestoreEligible(t *testing.T) {
 			name:         "direct local",
 			lazyFlag:     true,
 			directLocal:  true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 			runtimeClass: "gvisor",
 			rec:          baseRec(),
 			want:         false,
 		},
 		{
+			name:         "downgraded fidelity VOLUMES skips lazy (NEW-1)",
+			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+			runtimeClass: "gvisor",
+			rec:          baseRec(),
+			want:         false,
+		},
+		{
+			name:         "downgraded fidelity ROOTFS skips lazy (NEW-1)",
+			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+			runtimeClass: "gvisor",
+			rec:          baseRec(),
+			want:         false,
+		},
+		{
+			name:         "shared snapshot with snapshotCache enabled skips lazy (A2)",
+			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+			sharing:      ateletpb.SnapshotSharing_SNAPSHOT_SHARING_SHARED,
+			withCache:    true,
+			runtimeClass: "gvisor",
+			rec:          baseRec(),
+			want:         false,
+		},
+		{
+			name:         "below minBytes threshold skips lazy",
+			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+			runtimeClass: "gvisor",
+			rec: &sandboxAssetsRecord{
+				LazyIndexes:   map[string]string{lazyRestoreFileName: digest},
+				LazyFileSizes: map[string]int64{lazyRestoreFileName: 64 << 20},
+			},
+			minBytes: 256 << 20,
+			want:     false,
+		},
+		{
+			name:         "meets minBytes threshold allows lazy",
+			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+			runtimeClass: "gvisor",
+			rec: &sandboxAssetsRecord{
+				LazyIndexes:   map[string]string{lazyRestoreFileName: digest},
+				LazyFileSizes: map[string]int64{lazyRestoreFileName: 512 << 20},
+			},
+			minBytes: 256 << 20,
+			want:     true,
+		},
+		{
 			name:         "runtime is microvm",
 			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 			runtimeClass: "microvm",
 			rec:          baseRec(),
 			want:         false,
@@ -139,6 +198,7 @@ func TestLazyRestoreEligible(t *testing.T) {
 		{
 			name:         "manifest has no index",
 			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 			runtimeClass: "gvisor",
 			rec:          &sandboxAssetsRecord{},
 			want:         false,
@@ -146,6 +206,7 @@ func TestLazyRestoreEligible(t *testing.T) {
 		{
 			name:         "manifest has an index for another file only",
 			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 			runtimeClass: "gvisor",
 			rec:          &sandboxAssetsRecord{LazyIndexes: map[string]string{"other.img": digest}},
 			want:         false,
@@ -153,6 +214,7 @@ func TestLazyRestoreEligible(t *testing.T) {
 		{
 			name:         "snapshot recently failed lazy restore",
 			lazyFlag:     true,
+			fidelity:     ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 			runtimeClass: "gvisor",
 			rec:          baseRec(),
 			failedMark:   true,
@@ -161,11 +223,23 @@ func TestLazyRestoreEligible(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &Atelet{lazyRestore: tt.lazyFlag, lazyFailed: newLazyFailedSet()}
+			s := &Atelet{
+				lazyRestore:         tt.lazyFlag,
+				lazyRestoreMinBytes: tt.minBytes,
+				lazyFailed:          newLazyFailedSet(),
+			}
+			if tt.withCache {
+				cache, err := filecache.New(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.snapshotCache = cache
+			}
 			if tt.failedMark {
 				s.lazyFailed.mark(snapshotUUID)
 			}
-			got := s.lazyRestoreEligible(tt.directLocal, tt.runtimeClass, tt.rec, snapshotUUID)
+			durable := &ateletpb.ObjectStorage{Sharing: tt.sharing}
+			got := s.lazyRestoreEligible(tt.directLocal, tt.fidelity, durable, tt.runtimeClass, tt.rec, snapshotUUID)
 			if got != tt.want {
 				t.Errorf("lazyRestoreEligible = %v, want %v", got, tt.want)
 			}
@@ -493,7 +567,6 @@ func newLazyRestoreFixture(t *testing.T, lazyFlag bool) *lazyRestoreFixture {
 		imageCache:         newImageVolumeStore(t),
 		anonGCSClient:      fakeObjectStorage{data: release.tarball},
 		systemInfoVolumes:  newSystemInfoVolumeRefresher(nil, nil),
-		lazyRestore:        lazyFlag,
 		lazyFailed:         newLazyFailedSet(),
 	}
 	advertiseRuntime(t, s, sandboxRec)
@@ -517,6 +590,9 @@ func newLazyRestoreFixture(t *testing.T, lazyFlag bool) *lazyRestoreFixture {
 	if err := s.uploadSnapshot(t.Context(), testActor, uri, srcDir, &manifestRec); err != nil {
 		t.Fatalf("seeding durable snapshot: %v", err)
 	}
+	// Enable lazyRestore after seeding so seeding preserves the fixture's
+	// synthetic lazyIndexDigest rather than re-indexing pages.img.
+	s.lazyRestore = lazyFlag
 
 	host := imageVolumeTestRegistry(t)
 	pinnedImage := pushTestImage(t, host+"/actor:v1", singleFileLayer(t, "bin/app", "app"))
@@ -745,5 +821,67 @@ func TestRestoreLazyPath_DirectLocalSkipsSession(t *testing.T) {
 	}
 	if !f.worker.preserveRestoreDir {
 		t.Error("restore did not take the directLocal path")
+	}
+}
+
+func TestRestoreLazyPath_ResourceExhaustedFallsBackToFull(t *testing.T) {
+	f := newLazyRestoreFixture(t, true)
+	f.plugin.openErr = status.Error(codes.ResourceExhausted, "too many open read sessions")
+
+	if _, err := f.s.Restore(t.Context(), f.req); err != nil {
+		t.Fatalf("Restore on ResourceExhausted = %v, want fallback to full restore", err)
+	}
+	if got := f.worker.lastRestore().GetLazyRestore(); got != nil {
+		t.Errorf("lazy_restore sent to worker = %v, want nil", got)
+	}
+	if !restoreDirHasFile(f.actorUID, "pages.img") {
+		t.Error("pages.img was not downloaded after ResourceExhausted fallback")
+	}
+}
+
+func TestRestoreLazyPath_FidelityDowngradeSkipsLazy(t *testing.T) {
+	for _, fidelity := range []ateletpb.SnapshotFidelity{
+		ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+		ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+	} {
+		t.Run(fidelity.String(), func(t *testing.T) {
+			f := newLazyRestoreFixture(t, true)
+			f.req.Snapshot.Fidelity = fidelity
+			if _, err := f.s.Restore(t.Context(), f.req); err != nil {
+				t.Fatalf("Restore(%v) = %v, want nil", fidelity, err)
+			}
+			if len(f.plugin.opens()) != 0 {
+				t.Errorf("OpenReadSession called on downgraded fidelity %v", fidelity)
+			}
+			if got := f.worker.lastRestore().GetLazyRestore(); got != nil {
+				t.Errorf("lazy_restore sent on downgraded fidelity %v", fidelity)
+			}
+		})
+	}
+}
+
+func TestRestoreLazyPath_RevokesSessionOnTerminate(t *testing.T) {
+	f := newLazyRestoreFixture(t, true)
+	f.plugin.openResp = &objectstore.OpenReadSessionResponse{
+		SessionId:        "session-live",
+		Capability:       bytes.Repeat([]byte{0x77}, 32),
+		SocketPath:       "/var/lib/ate/objectstore-read/read.sock",
+		ServerCertSha256: bytes.Repeat([]byte{0x88}, 32),
+	}
+	if _, err := f.s.Restore(t.Context(), f.req); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if len(f.plugin.closes()) != 0 {
+		t.Fatalf("closes after Restore = %v, want none", f.plugin.closes())
+	}
+	f.s.revokeActiveLazySession(t.Context(), f.actorUID)
+	closes := f.plugin.closes()
+	if len(closes) != 1 || closes[0] != "session-live" {
+		t.Errorf("closes after revokeActiveLazySession = %v, want [session-live]", closes)
+	}
+	// Idempotent second revoke does not re-close.
+	f.s.revokeActiveLazySession(t.Context(), f.actorUID)
+	if len(f.plugin.closes()) != 1 {
+		t.Errorf("second revoke called CloseReadSession again: %v", f.plugin.closes())
 	}
 }

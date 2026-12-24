@@ -57,7 +57,7 @@ const usage = `usage: objectstore-plugin <node|control|healthcheck> [flags]`
 
 // readServerShutdownGrace bounds how long the lazy-restore read server waits
 // for in-flight reads to finish during a graceful shutdown.
-const readServerShutdownGrace = 10 * time.Second
+const readServerShutdownGrace = 30 * time.Second
 
 // sessionSweepInterval is how often an idle plugin drops expired or idled-out
 // lazy-restore read sessions that no new OpenReadSession call has reclaimed
@@ -153,6 +153,9 @@ func main() {
 		}
 		lazyFrameBytes, err := parseCapacity(*lazyFrameSize)
 		if err != nil {
+			serverboot.Fatal(ctx, "Invalid --lazy-frame-size", err)
+		}
+		if err := objectstorage.ValidateLazyFrameSize(lazyFrameBytes); err != nil {
 			serverboot.Fatal(ctx, "Invalid --lazy-frame-size", err)
 		}
 		// On GCS every transfer runs on a token scoped to its actor, from the

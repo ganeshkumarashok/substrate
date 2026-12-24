@@ -52,29 +52,32 @@ func TestCheckGVisorReleaseMismatch(t *testing.T) {
 	}
 }
 
-func TestCheckGVisorReleaseUnsetIsNotFatal(t *testing.T) {
-	// Upstream gvisorbinaries.VerifyMatchingRelease treats an unset env var
-	// as "should only happen when sidecars are launched by hand" and warns
-	// rather than fails; failing closed here would only make manual/local
-	// testing harder, without making a real runsc/gofer skew any less
-	// detectable (runsc always sets this var for a real sidecar).
-	if err := checkGVisorRelease("", discardLogger()); err != nil {
-		t.Errorf("checkGVisorRelease(\"\") = %v, want nil (unset is a warning, not a failure)", err)
+func TestCheckGVisorReleaseUnsetFailsClosed(t *testing.T) {
+	if err := checkGVisorRelease("", discardLogger()); err == nil {
+		t.Errorf("checkGVisorRelease(\"\") = nil, want fail-closed error (S7)")
 	}
 }
 
 func TestCheckGVisorReleaseSkipForms(t *testing.T) {
 	for _, val := range []string{
-		"SKIP",
 		"SKIP:" + gvisorRelease,
+		"TESTONLY_SKIP:" + gvisorRelease,
+	} {
+		t.Run("matching_"+val, func(t *testing.T) {
+			if err := checkGVisorRelease(val, discardLogger()); err != nil {
+				t.Errorf("checkGVisorRelease(%q) = %v, want nil (skip names matching release)", val, err)
+			}
+		})
+	}
+	for _, val := range []string{
+		"SKIP",
 		"SKIP:some-other-release",
 		"TESTONLY_SKIP",
-		"TESTONLY_SKIP:" + gvisorRelease,
 		"TESTONLY_SKIP:some-other-release",
 	} {
-		t.Run(val, func(t *testing.T) {
-			if err := checkGVisorRelease(val, discardLogger()); err != nil {
-				t.Errorf("checkGVisorRelease(%q) = %v, want nil (enforcement explicitly skipped)", val, err)
+		t.Run("rejected_"+val, func(t *testing.T) {
+			if err := checkGVisorRelease(val, discardLogger()); err == nil {
+				t.Errorf("checkGVisorRelease(%q) = nil, want fail-closed error (S7)", val)
 			}
 		})
 	}

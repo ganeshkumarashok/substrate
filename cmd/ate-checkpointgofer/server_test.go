@@ -97,7 +97,7 @@ func newTestServer(t *testing.T, cfg *config) *goferServer {
 }
 
 func passthroughConfig(dir string) *config {
-	return &config{V: 1, RestoreDir: dir}
+	return &config{V: 1, RestoreDir: dir, Passthrough: true}
 }
 
 func writeRestoreFile(t *testing.T, dir, name string, content []byte) {
@@ -369,8 +369,8 @@ func TestOpenReadRemoteSeamEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenRead(pages.img): %v", err)
 	}
-	if _, ok := ar.(*stateio.IOReader); !ok {
-		t.Errorf("OpenRead(pages.img) returned %T, want *stateio.IOReader (remote path)", ar)
+	if _, ok := ar.(*remoteAsyncReader); !ok {
+		t.Errorf("OpenRead(pages.img) returned %T, want *remoteAsyncReader (remote path)", ar)
 	}
 	got := readAsyncAll(t, ar, len(want))
 	if !bytes.Equal(got, want) {
@@ -498,5 +498,17 @@ func TestWriteFileNoFollowOverwritesExistingRegularFile(t *testing.T) {
 	}
 	if string(got) != "second, shorter overwrite" {
 		t.Errorf("content = %q, want the second write's content (and nothing left over from the first)", got)
+	}
+}
+
+func TestOpenLocalRejectsFIFOWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, checkpointfiles.StateFileName)
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	srv := newTestServer(t, passthroughConfig(dir))
+	if _, err := srv.OpenRead(checkpointfiles.StateFileName); err == nil {
+		t.Fatal("OpenRead accepted a FIFO, want non-regular-file error")
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -382,5 +383,73 @@ func TestHTTPFetcherRejectsShortBody(t *testing.T) {
 	defer cancel()
 	if err := fetcher.FetchRange(ctx, "pages.img.zstd", 0, make([]byte, 10)); err == nil {
 		t.Fatal("FetchRange accepted a short body")
+	}
+}
+
+func TestHTTPFetcherRedactsErrorBodyAndChecksOverflow(t *testing.T) {
+	cert, certSHA256, err := objectstoreplugin.GenerateReadServerCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secretBody = "TOP-SECRET-TOKEN-REFLECTION"
+	rs := startRecordingServer(t, cert, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(secretBody))
+	})
+	fetcher := lazysnapshot.NewHTTPFetcher(rs.socket, certSHA256[:], "session1", []byte("capability"))
+	err = fetcher.FetchRange(t.Context(), "pages.img.zstd", 0, make([]byte, 10))
+	if err == nil {
+		t.Fatal("FetchRange accepted 500 response")
+	}
+	if strings.Contains(err.Error(), secretBody) {
+		t.Fatalf("FetchRange error leaked peer response body: %v", err)
+	}
+	if err := fetcher.FetchRange(t.Context(), "pages.img.zstd", 1<<62, make([]byte, 10)); err == nil {
+		// Sanity: valid high offset hits server (500) rather than panicking.
+		t.Fatal("expected error")
+	}
+	if err := fetcher.FetchRange(t.Context(), "pages.img.zstd", (1<<63)-5, make([]byte, 10)); err == nil || !strings.Contains(err.Error(), "overflow") {
+		t.Fatalf("FetchRange overflow = %v, want overflow error", err)
+	}
+}
+
+func TestHTTPFetcherChunksRangesOver16MiB(t *testing.T) {
+	cert, certSHA256, err := objectstoreplugin.GenerateReadServerCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 16<<20 + 64<<10 // MaxFrameComp: slightly over 16 MiB
+	rs := startRecordingServer(t, cert, func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			http.Error(w, "bad range", http.StatusBadRequest)
+			return
+		}
+		n := end - start + 1
+		if n > 16<<20 {
+			http.Error(w, "range too large", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", n))
+		w.WriteHeader(http.StatusPartialContent)
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte((start + int64(i)) & 0xff)
+		}
+		_, _ = w.Write(buf)
+	})
+	fetcher := lazysnapshot.NewHTTPFetcher(rs.socket, certSHA256[:], "session1", []byte("capability"))
+	dst := make([]byte, size)
+	if err := fetcher.FetchRange(t.Context(), "pages.img.zstd", 0, dst); err != nil {
+		t.Fatalf("FetchRange(>16 MiB): %v", err)
+	}
+	if got := rs.calls.Load(); got != 2 {
+		t.Errorf("server saw %d calls, want 2 chunked wire ranges", got)
+	}
+	for i := range dst {
+		if dst[i] != byte(i&0xff) {
+			t.Fatalf("byte %d = %d, want %d", i, dst[i], byte(i&0xff))
+		}
 	}
 }

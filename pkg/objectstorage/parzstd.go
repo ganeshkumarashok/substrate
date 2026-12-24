@@ -43,9 +43,14 @@ const (
 	// parZstdQueue is how many chunks may be outstanding per worker, so the producer
 	// can run ahead while workers compress.
 	parZstdQueue = 2
-	// parZstdFrameCap is the capacity of a pooled output buffer: one chunk's frame
-	// even when the chunk does not compress.
+	// parZstdFrameCap is the capacity of a pooled 8 MiB output buffer: one
+	// chunk's frame even when the chunk does not compress.
 	parZstdFrameCap = parZstdChunk + parZstdChunk/16
+	// parZstdMinFrameCap is the pooled output buffer capacity for 1 MiB frames
+	// (the default lazy-restore frame size).
+	parZstdMinFrameCap = parZstdMinChunk + parZstdMinChunk/16
+	// lazyMinFrameSize is the smallest frame size SendFileIndexed accepts.
+	lazyMinFrameSize = 256 << 10
 )
 
 // Chunk and frame buffers are pooled across uploads rather than allocated for each
@@ -56,8 +61,9 @@ const (
 // channel on first use, which ties it to the synctest bubble (in tests) that first
 // used it.
 var (
-	parZstdChunkPool = sync.Pool{New: func() any { b := make([]byte, 0, parZstdChunk); return &b }}
-	parZstdFramePool = sync.Pool{New: func() any { b := make([]byte, 0, parZstdFrameCap); return &b }}
+	parZstdChunkPool    = sync.Pool{New: func() any { b := make([]byte, 0, parZstdChunk); return &b }}
+	parZstdFramePool    = sync.Pool{New: func() any { b := make([]byte, 0, parZstdFrameCap); return &b }}
+	parZstdMinFramePool = sync.Pool{New: func() any { b := make([]byte, 0, parZstdMinFrameCap); return &b }}
 )
 
 // parZstdChunkSize returns the per-frame chunk size for a sparse file with
@@ -92,7 +98,12 @@ func newChunkEncoderSized(chunk int64) *zstd.Encoder {
 		zstd.WithSingleSegment(true),
 	}
 	if chunk > 0 && chunk < 4<<20 {
-		opts = append(opts, zstd.WithWindowSize(int(max(chunk, parZstdMinChunk))))
+		// zstd requires WithWindowSize to be a power of two >= MinWindowSize.
+		win := int64(lazyMinFrameSize)
+		for win < chunk && win < 4<<20 {
+			win <<= 1
+		}
+		opts = append(opts, zstd.WithWindowSize(int(win)))
 	}
 	enc, err := zstd.NewWriter(nil, opts...)
 	if err != nil {
@@ -104,6 +115,17 @@ func newChunkEncoderSized(chunk int64) *zstd.Encoder {
 
 func getChunk() []byte { return (*parZstdChunkPool.Get().(*[]byte))[:0] }
 func getFrame() []byte { return (*parZstdFramePool.Get().(*[]byte))[:0] }
+
+func getFrameForChunk(chunkLen int) []byte {
+	switch chunkLen {
+	case parZstdChunk:
+		return getFrame()
+	case parZstdMinChunk:
+		return (*parZstdMinFramePool.Get().(*[]byte))[:0]
+	default:
+		return make([]byte, 0, chunkLen+chunkLen/16)
+	}
+}
 
 func getChunkSized(chunk int64) []byte {
 	if chunk == parZstdChunk {
@@ -120,9 +142,13 @@ func putChunk(b []byte) {
 }
 
 func putFrame(b []byte) {
-	if cap(b) == parZstdFrameCap {
+	switch cap(b) {
+	case parZstdFrameCap:
 		b = b[:0]
 		parZstdFramePool.Put(&b)
+	case parZstdMinFrameCap:
+		b = b[:0]
+		parZstdMinFramePool.Put(&b)
 	}
 }
 
@@ -238,15 +264,10 @@ func (p *parZstd) worker() {
 	enc := newChunkEncoderSized(p.chunk)
 	defer enc.Close()
 	for j := range p.jobs {
-		// Only a full chunk takes a pooled frame. A partial one (a small file, or
-		// the tail of a stream) gets a buffer its own size, so many small uploads
-		// at once don't each hold a full-size frame.
-		var dst []byte
-		if len(j.buf) == parZstdChunk {
-			dst = getFrame()
-		} else {
-			dst = make([]byte, 0, len(j.buf)+len(j.buf)/16)
-		}
+		// Only full standard chunks (8 MiB or 1 MiB) take a pooled frame.
+		// Partial tails get an exact-sized buffer so small uploads do not
+		// pin full-size frames.
+		dst := getFrameForChunk(len(j.buf))
 		streamLen := len(j.buf)
 		j.out <- parZstdFrame{data: enc.EncodeAll(j.buf, dst), streamLen: streamLen}
 		p.free <- j.buf[:0]
@@ -334,11 +355,9 @@ func (p *parZstd) flushInline() {
 	}
 	out := p.frame
 	if out == nil {
-		if len(p.buf) == parZstdChunk {
-			p.frame = getFrame()
-			out = p.frame
-		} else {
-			out = make([]byte, 0, len(p.buf)+len(p.buf)/16)
+		out = getFrameForChunk(len(p.buf))
+		if int64(len(p.buf)) == p.chunk {
+			p.frame = out
 		}
 	}
 	out = p.enc.EncodeAll(p.buf, out[:0])

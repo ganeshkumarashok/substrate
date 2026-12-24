@@ -137,13 +137,13 @@ func TestGvisorBinDir(t *testing.T) {
 // --- ensureLazyRestoreDir ---
 
 func TestEnsureLazyRestoreDir(t *testing.T) {
-	t.Run("fresh", func(t *testing.T) {
+	t.Run("fresh execution-unique dir", func(t *testing.T) {
 		lazyRunDir := filepath.Join(t.TempDir(), "ate-lazy")
-		dir, err := ensureLazyRestoreDir(lazyRunDir, "actor-a")
+		dir, err := ensureLazyRestoreDir(lazyRunDir, "actor-a", "exec-1")
 		if err != nil {
 			t.Fatalf("ensureLazyRestoreDir: %v", err)
 		}
-		if want := filepath.Join(lazyRunDir, "actor-a"); dir != want {
+		if want := filepath.Join(lazyRunDir, "actor-a", "exec-1"); dir != want {
 			t.Errorf("ensureLazyRestoreDir() = %q, want %q", dir, want)
 		}
 		fi, err := os.Stat(dir)
@@ -152,6 +152,34 @@ func TestEnsureLazyRestoreDir(t *testing.T) {
 		}
 		if perm := fi.Mode().Perm(); perm != 0o700 {
 			t.Errorf("mode = %v, want 0700", perm)
+		}
+	})
+
+	t.Run("sibling activations do not disturb each other", func(t *testing.T) {
+		lazyRunDir := filepath.Join(t.TempDir(), "ate-lazy")
+		d1, err := ensureLazyRestoreDir(lazyRunDir, "actor-a", "exec-1")
+		if err != nil {
+			t.Fatalf("ensureLazyRestoreDir exec-1: %v", err)
+		}
+		d2, err := ensureLazyRestoreDir(lazyRunDir, "actor-a", "exec-2")
+		if err != nil {
+			t.Fatalf("ensureLazyRestoreDir exec-2: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(d2, "sentinel"), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Delayed cleanup of exec-1 must never remove exec-2.
+		if err := (&lazyRestoreSetup{dir: d1}).cleanup(); err != nil {
+			t.Fatalf("cleanup exec-1: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(d2, "sentinel")); err != nil {
+			t.Fatalf("sibling exec-2 disturbed by exec-1 cleanup: %v", err)
+		}
+		if err := (&lazyRestoreSetup{dir: d2}).cleanup(); err != nil {
+			t.Fatalf("cleanup exec-2: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(lazyRunDir, "actor-a")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("empty actor parent should be removed once last execution cleans up: %v", err)
 		}
 	})
 
@@ -165,7 +193,7 @@ func TestEnsureLazyRestoreDir(t *testing.T) {
 		if err := os.Symlink(real, lazyRunDir); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ensureLazyRestoreDir(lazyRunDir, "actor-a"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, err := ensureLazyRestoreDir(lazyRunDir, "actor-a", "exec-1"); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Errorf("ensureLazyRestoreDir() = %v, want an error naming the symlink", err)
 		}
 	})
@@ -176,7 +204,7 @@ func TestEnsureLazyRestoreDir(t *testing.T) {
 		if err := os.Symlink(elsewhere, filepath.Join(lazyRunDir, "actor-a")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ensureLazyRestoreDir(lazyRunDir, "actor-a"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, err := ensureLazyRestoreDir(lazyRunDir, "actor-a", "exec-1"); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Errorf("ensureLazyRestoreDir() = %v, want an error naming the symlink", err)
 		}
 	})
@@ -186,14 +214,14 @@ func TestEnsureLazyRestoreDir(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(lazyRunDir, "actor-a"), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ensureLazyRestoreDir(lazyRunDir, "actor-a"); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		if _, err := ensureLazyRestoreDir(lazyRunDir, "actor-a", "exec-1"); err == nil || !strings.Contains(err.Error(), "not a directory") {
 			t.Errorf("ensureLazyRestoreDir() = %v, want an error naming it not a directory", err)
 		}
 	})
 
-	t.Run("clears a stale leftover directory", func(t *testing.T) {
+	t.Run("clears a stale leftover directory for same execution", func(t *testing.T) {
 		lazyRunDir := t.TempDir()
-		stale := filepath.Join(lazyRunDir, "actor-a")
+		stale := filepath.Join(lazyRunDir, "actor-a", "exec-1")
 		if err := os.MkdirAll(filepath.Join(stale, "sidecars"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -201,7 +229,7 @@ func TestEnsureLazyRestoreDir(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		dir, err := ensureLazyRestoreDir(lazyRunDir, "actor-a")
+		dir, err := ensureLazyRestoreDir(lazyRunDir, "actor-a", "exec-1")
 		if err != nil {
 			t.Fatalf("ensureLazyRestoreDir: %v", err)
 		}
@@ -492,7 +520,7 @@ func TestPrepareLazyRestoreSuccess(t *testing.T) {
 		Files: map[string]*ateworkerpb.LazyFile{"pages.img": {DataObject: "pages.img.zstd", IndexObject: "pages.img.zidx", IndexSha256: strings.Repeat("cd", 32)}},
 	}
 
-	setup, err := prepareLazyRestore(f.lazyRunDir, f.goferPath, "actor-a", f.runscPath, f.restoreDir, lazy)
+	setup, err := prepareLazyRestore(f.lazyRunDir, f.goferPath, "actor-a", "exec-1", f.runscPath, f.restoreDir, lazy)
 	if err != nil {
 		t.Fatalf("prepareLazyRestore: %v", err)
 	}
@@ -534,7 +562,7 @@ func TestPrepareLazyRestoreSuccess(t *testing.T) {
 
 func TestPrepareLazyRestoreFailsClosedOnBadGoferPath(t *testing.T) {
 	f := newLazyPrepFixture(t)
-	if _, err := prepareLazyRestore(f.lazyRunDir, filepath.Join(f.goferPath, "does-not-exist"), "actor-a", f.runscPath, f.restoreDir, &ateworkerpb.LazyRestore{}); err == nil {
+	if _, err := prepareLazyRestore(f.lazyRunDir, filepath.Join(f.goferPath, "does-not-exist"), "actor-a", "exec-1", f.runscPath, f.restoreDir, &ateworkerpb.LazyRestore{}); err == nil {
 		t.Fatal("prepareLazyRestore() = nil error, want one for a bad gofer path")
 	}
 	// Fails before ever touching the filesystem: no actor directory left
@@ -552,7 +580,7 @@ func TestPrepareLazyRestoreCleansUpOnMarkerFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	lazy := &ateworkerpb.LazyRestore{Files: map[string]*ateworkerpb.LazyFile{}}
-	if _, err := prepareLazyRestore(f.lazyRunDir, f.goferPath, "actor-a", f.runscPath, f.restoreDir, lazy); err == nil {
+	if _, err := prepareLazyRestore(f.lazyRunDir, f.goferPath, "actor-a", "exec-1", f.runscPath, f.restoreDir, lazy); err == nil {
 		t.Fatal("prepareLazyRestore() = nil error, want one for a pre-existing marker")
 	}
 	if _, err := os.Stat(filepath.Join(f.lazyRunDir, "actor-a")); !errors.Is(err, os.ErrNotExist) {

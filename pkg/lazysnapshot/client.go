@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -40,9 +41,16 @@ import (
 )
 
 const (
-	// requestTimeout bounds one HTTP round trip, matching the read server's
-	// own per-request budget (spec 3.3: "per-request timeout 30 s").
-	requestTimeout = 30 * time.Second
+	// requestTimeout bounds one HTTP round trip, staying under the read
+	// server's 35 s backstop so a hung read cancels promptly.
+	requestTimeout = 15 * time.Second
+
+	// maxWireRangeBytes is the largest single Range request the plugin read
+	// server accepts (internal/objectstoreplugin/readserver.go maxRangeBytes).
+	// FetchRange splits larger requests (for example a >16 MiB index or an
+	// incompressible 16 MiB frame with zstd header overhead) into wire ranges
+	// at most this size.
+	maxWireRangeBytes = 16 << 20
 
 	// maxRetries bounds how many times FetchRange retries a 503 or a
 	// transport error (a dial failure, a reset connection, a failed
@@ -50,13 +58,12 @@ const (
 	// with jittered backoff. A persistent failure, such as a squatter at the
 	// socket path, still exhausts its retries and returns an error: it is
 	// never treated as success (S2, S7).
-	maxRetries     = 5
+	maxRetries     = 3
 	retryBaseDelay = 50 * time.Millisecond
 	retryMaxDelay  = 2 * time.Second
 
 	// maxErrorBodyBytes bounds how much of an unexpected response body
-	// FetchRange reads before giving up, so a misbehaving or hostile server
-	// cannot make a failed request allocate without bound.
+	// discard drains so a misbehaving server cannot tie up a connection.
 	maxErrorBodyBytes = 4 << 10
 )
 
@@ -142,8 +149,23 @@ func (f *HTTPFetcher) FetchRange(ctx context.Context, object string, off int64, 
 	if off < 0 {
 		return fmt.Errorf("lazysnapshot: negative offset %d", off)
 	}
-	end := off + int64(len(dst)) - 1
+	if int64(len(dst))-1 > math.MaxInt64-off {
+		return fmt.Errorf("lazysnapshot: range overflow at offset %d length %d", off, len(dst))
+	}
 	reqURL := f.objectURL(object)
+	for done := 0; done < len(dst); {
+		chunk := min(len(dst)-done, maxWireRangeBytes)
+		chunkOff := off + int64(done)
+		if err := f.fetchChunk(ctx, object, reqURL, chunkOff, dst[done:done+chunk]); err != nil {
+			return err
+		}
+		done += chunk
+	}
+	return nil
+}
+
+func (f *HTTPFetcher) fetchChunk(ctx context.Context, object, reqURL string, off int64, dst []byte) error {
+	end := off + int64(len(dst)) - 1
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", off, end)
 
 	var lastErr error
@@ -184,8 +206,8 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, reqURL, rangeHeader string,
 		return &retryableError{fmt.Errorf("lazysnapshot: read server reports overloaded (503)")}
 	}
 	if resp.StatusCode != http.StatusPartialContent {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return fmt.Errorf("lazysnapshot: unexpected status %s for Range %s: %s", resp.Status, rangeHeader, body)
+		discard(resp.Body)
+		return fmt.Errorf("lazysnapshot: unexpected status %d for Range %s", resp.StatusCode, rangeHeader)
 	}
 
 	wantRangePrefix := fmt.Sprintf("bytes %d-%d/", off, end)

@@ -256,7 +256,7 @@ func restoreDirForHelper(t *testing.T) (dir string, lazyRestoreJSON string) {
 	writeRestoreFile(t, dir, checkpointfiles.PagesMetadataFileName, []byte("helper-process pages_meta.img"))
 	writeRestoreFile(t, dir, checkpointfiles.PagesFileName, bytes.Repeat([]byte("Z"), 4096))
 
-	b, err := json.Marshal(&config{V: 1, RestoreDir: dir})
+	b, err := json.Marshal(&config{V: 1, RestoreDir: dir, Passthrough: true})
 	if err != nil {
 		t.Fatalf("marshaling config: %v", err)
 	}
@@ -277,7 +277,7 @@ func TestRunEndToEnd(t *testing.T) {
 	_, lazyRestoreJSON := restoreDirForHelper(t)
 	h := spawnRunHelper(t, realisticHelperArgv(), map[string]string{
 		configEnvVar:         lazyRestoreJSON,
-		enforceReleaseEnvVar: "SKIP",
+		enforceReleaseEnvVar: "SKIP:" + gvisorRelease,
 	}, []byte(`{"ignored":"marker only"}`), true /* withClientSocket */)
 
 	client, err := stateipc.NewAsyncFileClient(urpc.NewClient(h.client))
@@ -323,7 +323,7 @@ func TestRunEndToEnd(t *testing.T) {
 // run first).
 func TestRunHardensBeforeAnythingElse(t *testing.T) {
 	h := spawnRunHelper(t, []string{"checkpointgofer", "-sock-fd=3", "-gcs-opts-fd=4"} /* missing -allow-checkpoint-reads */, map[string]string{
-		enforceReleaseEnvVar: "SKIP",
+		enforceReleaseEnvVar: "SKIP:" + gvisorRelease,
 	}, nil, false /* withClientSocket */)
 
 	if code := h.wait(t); code != 1 {
@@ -342,7 +342,7 @@ func TestRunHardensBeforeAnythingElse(t *testing.T) {
 
 func TestRunFailsOnMissingAllowCheckpointReads(t *testing.T) {
 	h := spawnRunHelper(t, []string{"checkpointgofer", "-sock-fd=3", "-gcs-opts-fd=4"}, map[string]string{
-		enforceReleaseEnvVar: "SKIP",
+		enforceReleaseEnvVar: "SKIP:" + gvisorRelease,
 	}, nil, false)
 	if code := h.wait(t); code != 1 {
 		t.Errorf("exit code = %d, want 1 (missing -allow-checkpoint-reads)", code)
@@ -352,7 +352,7 @@ func TestRunFailsOnMissingAllowCheckpointReads(t *testing.T) {
 func TestRunFailsOnMissingEnvVar(t *testing.T) {
 	_, _ = restoreDirForHelper(t) // unused: ATE_LAZY_RESTORE is deliberately left unset below.
 	h := spawnRunHelper(t, realisticHelperArgv(), map[string]string{
-		enforceReleaseEnvVar: "SKIP",
+		enforceReleaseEnvVar: "SKIP:" + gvisorRelease,
 		// configEnvVar deliberately omitted: this is the "missing env var"
 		// case, and withEnv (via spawnRunHelper) guarantees it isn't
 		// inherited from this test process either.
@@ -395,7 +395,7 @@ func TestRunOversizedGCSOptsFDStillServes(t *testing.T) {
 	oversized := bytes.Repeat([]byte("x"), maxGCSOptsBytes+(1<<20)) // 1 MiB past the cap.
 	h := spawnRunHelper(t, realisticHelperArgv(), map[string]string{
 		configEnvVar:         lazyRestoreJSON,
-		enforceReleaseEnvVar: "SKIP",
+		enforceReleaseEnvVar: "SKIP:" + gvisorRelease,
 	}, oversized, true)
 
 	client, err := stateipc.NewAsyncFileClient(urpc.NewClient(h.client))

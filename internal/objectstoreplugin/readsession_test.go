@@ -458,19 +458,11 @@ func TestCloseReadSessionGrantsAGracePeriodThenCloses(t *testing.T) {
 	if _, err := p.CloseReadSession(t.Context(), &objectstore.CloseReadSessionRequest{SessionId: resp.GetSessionId()}); err != nil {
 		t.Fatalf("CloseReadSession: %v", err)
 	}
-	// Spec 3.2: "idle timeout 60 s after DELETE" -- a trailing read inside the
-	// grace window (e.g. gVisor's async page loader racing
-	// ate-checkpointgofer's Destroy()) must still succeed, not be refused.
-	if _, release, err := p.sessions.acquireRead(resp.GetSessionId(), resp.GetCapability(), "pages.img.zstd", 1); err != nil {
-		t.Errorf("read within the post-CloseReadSession grace period = %v, want success", err)
-	} else {
-		release()
-	}
-	// Once the grace period elapses, the session is gone.
-	now = now.Add(defaultDeleteGrace + time.Second)
+	// CloseReadSession on the trusted node socket revokes new reads immediately.
 	if _, _, err := p.sessions.acquireRead(resp.GetSessionId(), resp.GetCapability(), "pages.img.zstd", 1); !errors.Is(err, errSessionNotFound) {
-		t.Errorf("read after the post-CloseReadSession grace period = %v, want errSessionNotFound", err)
+		t.Errorf("read after CloseReadSession = %v, want errSessionNotFound", err)
 	}
+	_ = now
 
 	// Closing again, and closing a session that never existed, both succeed.
 	if _, err := p.CloseReadSession(t.Context(), &objectstore.CloseReadSessionRequest{SessionId: resp.GetSessionId()}); err != nil {

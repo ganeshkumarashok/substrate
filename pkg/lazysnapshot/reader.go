@@ -57,8 +57,13 @@ type ReaderOptions struct {
 	CacheBytes int64
 	// Retries is how many times a fetch is attempted (the first attempt
 	// plus up to Retries-1 more) before ReadAt gives up on it, with backoff
-	// between attempts. Zero (or negative) uses 3.
+	// between attempts. Zero (or negative) uses 3. Callers whose RangeFetcher
+	// already performs retries (for example HTTPFetcher) should set Retries: 1
+	// so retry counts do not multiply.
 	Retries int
+	// DecoderConcurrency bounds how many zstd frames this reader may decode in
+	// parallel. Zero (or negative) uses 2.
+	DecoderConcurrency int
 }
 
 // LatencyBucketBounds are the upper bounds (inclusive) of Stats'
@@ -178,10 +183,8 @@ type ReaderAt struct {
 	object string
 	opts   ReaderOptions
 
-	// dec is shared across every decode: WithDecoderConcurrency(1) gives it
-	// one internal block decoder, so concurrent DecodeAll calls already
-	// serialize through it exactly as the one-frame-at-a-time contract
-	// requires, without this reader adding its own lock around decoding.
+	// dec is shared across concurrent DecodeAll calls; DecoderConcurrency sets
+	// its internal block-decoder pool size.
 	dec *zstd.Decoder
 
 	cache *frameCache
@@ -213,9 +216,12 @@ func NewReaderAt(idx *Index, f RangeFetcher, dataObject string, o ReaderOptions)
 	if o.Retries <= 0 {
 		o.Retries = 3
 	}
+	if o.DecoderConcurrency <= 0 {
+		o.DecoderConcurrency = 2
+	}
 	dec, err := zstd.NewReader(nil,
 		zstd.WithDecoderMaxMemory(MaxFrameStream),
-		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderConcurrency(o.DecoderConcurrency),
 		zstd.WithDecoderLowmem(true),
 	)
 	if err != nil {
@@ -243,42 +249,61 @@ func (r *ReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 // ReadAtContext is ReadAt, with fetches bounded by ctx.
 func (r *ReaderAt) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	n, err := r.ReadAtVec(ctx, off, [][]byte{p})
+	return int(n), err
+}
+
+// ReadAtVec reads a contiguous logical range starting at off and scatters it
+// across bufs in order. It plans extents and coalesced frame fetches once for
+// the entire vector, clears only holes (not populated bytes), and avoids
+// int64 wraparound when the requested range extends past LogicalSize.
+func (r *ReaderAt) ReadAtVec(ctx context.Context, off int64, bufs [][]byte) (int64, error) {
 	if off < 0 {
 		return 0, fmt.Errorf("lazysnapshot: ReadAt: negative offset %d", off)
 	}
-	if len(p) == 0 {
-		if off > r.idx.LogicalSize {
+	if off > r.idx.LogicalSize {
+		return 0, io.EOF
+	}
+	rem := r.idx.LogicalSize - off
+	var want int64
+	eof := false
+	for _, b := range bufs {
+		blen := int64(len(b))
+		if blen == 0 {
+			continue
+		}
+		if blen > rem-want {
+			want = rem
+			eof = true
+			break
+		}
+		want += blen
+	}
+	if want == 0 {
+		if eof {
 			return 0, io.EOF
 		}
 		return 0, nil
 	}
-	if off >= r.idx.LogicalSize {
-		return 0, io.EOF
-	}
-	end := off + int64(len(p))
-	eof := false
-	if end > r.idx.LogicalSize {
-		end = r.idx.LogicalSize
-		eof = true
-	}
-	n := end - off
-	clear(p[:n]) // holes read as zeros; overwritten below wherever an extent covers them.
+	end := off + want
 
 	exts := overlappingExtents(r.idx.Extents, off, end)
+	var got map[int][]byte
 	if len(exts) > 0 {
 		needed := neededFrames(r.idx.Frames, exts, off, end)
-		got, err := r.ensureFrames(ctx, needed)
+		var err error
+		got, err = r.ensureFrames(ctx, needed)
 		if err != nil {
 			return 0, err
 		}
-		if err := r.fill(p[:n], off, exts, end, got); err != nil {
-			return 0, err
-		}
+	}
+	if err := r.fillVec(bufs, want, off, exts, end, got); err != nil {
+		return 0, err
 	}
 	if eof {
-		return int(n), io.EOF
+		return want, io.EOF
 	}
-	return int(n), nil
+	return want, nil
 }
 
 // overlappingExtents returns the (contiguous) slice of extents, sorted by
@@ -332,16 +357,52 @@ func neededFrames(frames []Frame, exts []Extent, off, end int64) []int {
 	return deduped
 }
 
-// fill copies the decoded bytes of exts within [off, end) into p (sized
-// end-off), using got — the frames ensureFrames just resolved for this exact
-// call, keyed by frame index. got is this call's own private map, never the
-// shared LRU (see ensureFrames): a concurrent put's eviction from the shared
-// cache cannot remove a frame from it mid-call.
-func (r *ReaderAt) fill(p []byte, off int64, exts []Extent, end int64, got map[int][]byte) error {
+// vecWriter writes sequential bytes or zeros into a slice of destination
+// mappings, advancing across slices without copying populated ranges twice.
+type vecWriter struct {
+	bufs [][]byte
+	bi   int
+	boff int
+}
+
+func (vw *vecWriter) writeZero(n int64) {
+	for n > 0 {
+		for vw.boff == len(vw.bufs[vw.bi]) {
+			vw.bi++
+			vw.boff = 0
+		}
+		take := min(n, int64(len(vw.bufs[vw.bi])-vw.boff))
+		clear(vw.bufs[vw.bi][vw.boff : vw.boff+int(take)])
+		vw.boff += int(take)
+		n -= take
+	}
+}
+
+func (vw *vecWriter) writeBytes(src []byte) {
+	for len(src) > 0 {
+		for vw.boff == len(vw.bufs[vw.bi]) {
+			vw.bi++
+			vw.boff = 0
+		}
+		take := copy(vw.bufs[vw.bi][vw.boff:], src)
+		vw.boff += take
+		src = src[take:]
+	}
+}
+
+// fillVec scatters the decoded bytes of exts within [off, end) into bufs (up
+// to total bytes), zero-filling only holes between extents.
+func (r *ReaderAt) fillVec(bufs [][]byte, total, off int64, exts []Extent, end int64, got map[int][]byte) error {
+	vw := vecWriter{bufs: bufs}
+	cursor := off
 	for _, e := range exts {
 		a, b := max(off, e.FileOff), min(end, e.end())
 		if a >= b {
 			continue
+		}
+		if a > cursor {
+			vw.writeZero(a - cursor)
+			cursor = a
 		}
 		streamPos := e.StreamOff + (a - e.FileOff)
 		for pos := a; pos < b; {
@@ -353,88 +414,144 @@ func (r *ReaderAt) fill(p []byte, off int64, exts []Extent, end int64, got map[i
 			}
 			inFrame := streamPos - fr.StreamOff
 			take := min(b-pos, int64(fr.StreamLen)-inFrame)
-			copy(p[pos-off:pos-off+take], data[inFrame:inFrame+take])
+			vw.writeBytes(data[inFrame : inFrame+take])
 			pos += take
 			streamPos += take
 		}
+		cursor = b
+	}
+	if end > cursor {
+		vw.writeZero(end - cursor)
 	}
 	return nil
 }
 
+type claimedRun struct {
+	frames []int
+	pf     *pendingFrame
+}
+
+type pendingWait struct {
+	frame int
+	pf    *pendingFrame
+}
+
 // ensureFrames fetches, verifies and decodes every frame in needed that is
-// not already cached, coalescing adjacent uncached frames into one fetch of
-// at most ReaderOptions.MaxFetchBytes compressed bytes. Singleflight is per
-// frame: a frame already being fetched by another call is waited on, not
-// fetched twice. It returns every needed frame's decoded bytes in a map
-// private to this call (see fill): the shared LRU cache (r.cache) is written
-// through for future reuse, but this call never reads a frame back out of it,
-// because another ReadAt's cache.put can evict an entry — its own budget has
-// no notion of "still needed by an in-flight caller" — between the moment
-// this call verifies/decodes (or finds cached) a frame and the moment fill
-// would otherwise have read it back. Holding the reference here instead keeps
-// it alive for this call regardless of what the shared cache does to its own
-// copy.
+// not already cached, coalescing adjacent uncached frames into runs of at most
+// ReaderOptions.MaxFetchBytes compressed bytes. It claims independent uncached
+// runs before waiting on overlapping pending frames, rechecks the cache under
+// r.mu to avoid a miss-to-lock race, and honors ctx cancellation while waiting.
 func (r *ReaderAt) ensureFrames(ctx context.Context, needed []int) (map[int][]byte, error) {
 	got := make(map[int][]byte, len(needed))
-	for i := 0; i < len(needed); {
-		fi := needed[i]
+	var misses []int
+	for _, fi := range needed {
+		if data, ok := r.cache.get(fi); ok {
+			r.cacheHits.Add(1)
+			got[fi] = data
+			continue
+		}
+		misses = append(misses, fi)
+	}
+	if len(misses) == 0 {
+		return got, nil
+	}
+
+	var (
+		runs  []claimedRun
+		waits []pendingWait
+	)
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("lazysnapshot: reader closed")
+	}
+	for i := 0; i < len(misses); {
+		fi := misses[i]
+		// Recheck cache under r.mu: another goroutine may have populated the
+		// cache and cleared r.pending between our fast-path miss and Lock().
 		if data, ok := r.cache.get(fi); ok {
 			r.cacheHits.Add(1)
 			got[fi] = data
 			i++
 			continue
 		}
-		r.mu.Lock()
-		if r.closed {
-			r.mu.Unlock()
-			return nil, fmt.Errorf("lazysnapshot: reader closed")
-		}
 		if p, ok := r.pending[fi]; ok {
-			r.mu.Unlock()
-			<-p.done
-			if p.err != nil {
-				return nil, p.err
-			}
-			got[fi] = p.data[fi]
+			waits = append(waits, pendingWait{frame: fi, pf: p})
 			i++
 			continue
 		}
-
 		run := []int{fi}
 		runBytes := int64(r.idx.Frames[fi].CompLen)
 		j := i + 1
-		for j < len(needed) && needed[j] == needed[j-1]+1 {
-			if r.cache.has(needed[j]) {
+		for j < len(misses) && misses[j] == misses[j-1]+1 {
+			nf := misses[j]
+			if r.cache.has(nf) {
 				break
 			}
-			if _, inflight := r.pending[needed[j]]; inflight {
+			if _, inflight := r.pending[nf]; inflight {
 				break
 			}
-			fl := int64(r.idx.Frames[needed[j]].CompLen)
+			fl := int64(r.idx.Frames[nf].CompLen)
 			if runBytes+fl > int64(r.opts.MaxFetchBytes) {
 				break
 			}
 			runBytes += fl
-			run = append(run, needed[j])
+			run = append(run, nf)
 			j++
 		}
 		pf := &pendingFrame{done: make(chan struct{})}
 		for _, f := range run {
 			r.pending[f] = pf
 		}
-		r.mu.Unlock()
-
-		r.fetchRun(ctx, run, pf)
-
-		if pf.err != nil {
-			return nil, pf.err
-		}
-		for _, f := range run {
-			got[f] = pf.data[f]
-		}
+		runs = append(runs, claimedRun{frames: run, pf: pf})
 		i = j
 	}
+	r.mu.Unlock()
+
+	var fetchErr error
+	for idx, cr := range runs {
+		if fetchErr != nil {
+			r.abortPending(cr.frames, cr.pf, fetchErr)
+			continue
+		}
+		r.fetchRun(ctx, cr.frames, cr.pf)
+		if cr.pf.err != nil {
+			fetchErr = cr.pf.err
+			// Abort remaining claimed runs on subsequent iterations so no
+			// concurrent waiter on them can hang.
+			continue
+		}
+		for _, f := range cr.frames {
+			got[f] = cr.pf.data[f]
+		}
+		_ = idx
+	}
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
+
+	for _, w := range waits {
+		select {
+		case <-w.pf.done:
+			if w.pf.err != nil {
+				return nil, w.pf.err
+			}
+			got[w.frame] = w.pf.data[w.frame]
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return got, nil
+}
+
+func (r *ReaderAt) abortPending(run []int, pf *pendingFrame, err error) {
+	pf.err = err
+	r.mu.Lock()
+	for _, f := range run {
+		delete(r.pending, f)
+	}
+	r.mu.Unlock()
+	close(pf.done)
 }
 
 // fetchRun fetches, verifies and decodes every frame in run as one range
@@ -501,14 +618,15 @@ func (r *ReaderAt) fetchWithRetry(ctx context.Context, start int64, buf []byte) 
 			}
 		}
 		t0 := time.Now()
+		r.firstFetchOnce.Do(func() { r.firstFetchNano.Store(t0.UnixNano()) })
 		err := r.fetch.FetchRange(ctx, r.object, start, buf)
 		r.recordFetch(time.Since(t0), int64(len(buf)), err == nil)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
-		if ctx.Err() != nil {
-			return fmt.Errorf("lazysnapshot: fetching range %d+%d: %w", start, len(buf), ctx.Err())
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("lazysnapshot: fetching range %d+%d: %w", start, len(buf), err)
 		}
 	}
 	return fmt.Errorf("lazysnapshot: fetching range %d+%d: %w", start, len(buf), lastErr)
@@ -540,7 +658,6 @@ func (r *ReaderAt) recordFetch(d time.Duration, n int64, ok bool) {
 	if ok {
 		r.fetchedBytes.Add(n)
 	}
-	r.firstFetchOnce.Do(func() { r.firstFetchNano.Store(time.Now().UnixNano()) })
 	bucket := len(LatencyBucketBounds)
 	for i, bound := range LatencyBucketBounds {
 		if d <= bound {

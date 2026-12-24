@@ -60,35 +60,21 @@ func cutReleaseSkip(val, prefix string) (string, bool) {
 }
 
 // checkGVisorRelease enforces the runsc/gofer version-skew check from spec
-// section 4 against val (the raw GVISOR_ENFORCE_RELEASE value; pass "" if
-// runsc did not set it, which VerifyMatchingRelease documents as the normal
-// case for runsc itself but a sidecar-only warning here, since
-// ate-checkpointgofer is always a sidecar). It logs to logger - never to
-// stdout/stderr directly, so every startup message, including this one,
-// lands wherever --log-fd (or its absence) already routes everything else -
-// and returns a non-nil error only in the one case spec section 4 requires
-// ate-checkpointgofer to refuse to start over: enforcement is active and
-// this binary's release does not match the one runsc named.
-//
-// This mirrors gvisorbinaries.VerifyMatchingRelease's semantics for the
-// "called by a sidecar" case (unset: warn, not fail; "SKIP"/"TESTONLY_SKIP":
-// warn, not fail, even on a mismatch; otherwise: must match exactly), with
-// one deliberate difference: it returns an error instead of panicking, so
-// run() (main.go) can fail closed with a controlled exit code and a clear
-// log line instead of a bare panic and stack trace.
+// section 4 against val (the raw GVISOR_ENFORCE_RELEASE value). It fails
+// closed unless val names this binary's exact gVisor release, either directly
+// ("<release>") or via runsc's skip-annotated form ("SKIP:<release>" /
+// "TESTONLY_SKIP:<release>"). Empty, bare "SKIP", and mismatched labels are
+// all rejected (S7).
 func checkGVisorRelease(val string, logger *log.Logger) error {
 	if val == "" {
-		logger.Printf("gvisor release check: %s is not set (is runsc starting this binary directly?); this build is %q",
+		return fmt.Errorf("%s is unset: refusing to start without a release label matching %q (S7)",
 			enforceReleaseEnvVar, gvisorRelease)
-		return nil
 	}
 	if want, ok := cutReleaseSkip(val, enforceReleaseTestonlySkip); ok {
-		logReleaseSkip(logger, want)
-		return nil
+		return checkSkippedRelease(want, logger)
 	}
 	if want, ok := cutReleaseSkip(val, enforceReleaseSkip); ok {
-		logReleaseSkip(logger, want)
-		return nil
+		return checkSkippedRelease(want, logger)
 	}
 	if val != gvisorRelease {
 		return fmt.Errorf("%s=%q does not match this binary's release %q: runsc and ate-checkpointgofer must be built from the same gVisor release (the stateipc/urpc wire protocol is gVisor-internal and version-sensitive); refusing to start (S7)",
@@ -98,18 +84,11 @@ func checkGVisorRelease(val string, logger *log.Logger) error {
 	return nil
 }
 
-// logReleaseSkip logs the outcome of an explicitly-disabled release check (a
-// "SKIP"/"TESTONLY_SKIP" form), mirroring the detail
-// gvisorbinaries.VerifyMatchingRelease logs for the same cases: whether an
-// expected release was even named, and if so whether this build happens to
-// match it anyway.
-func logReleaseSkip(logger *log.Logger, want string) {
-	switch want {
-	case "":
-		logger.Printf("gvisor release check: not enforced (skip requested); this build is %q", gvisorRelease)
-	case gvisorRelease:
-		logger.Printf("gvisor release check: not enforced (skip requested); build label %q matches the expected release anyway", gvisorRelease)
-	default:
-		logger.Printf("gvisor release check: not enforced (skip requested); this build is %q but the expected release is %q", gvisorRelease, want)
+func checkSkippedRelease(want string, logger *log.Logger) error {
+	if want != gvisorRelease {
+		return fmt.Errorf("%s skip label %q does not match this binary's release %q: refusing to start (S7)",
+			enforceReleaseEnvVar, want, gvisorRelease)
 	}
+	logger.Printf("gvisor release check: skip form names %q, matching this binary's release", gvisorRelease)
+	return nil
 }

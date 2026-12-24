@@ -194,15 +194,13 @@ func gvisorBinDir(runscPath string) (string, error) {
 	return filepath.Join(filepath.Dir(resolved), gvisorBinDirName), nil
 }
 
-// ensureLazyRestoreDir creates the pod-private per-actor directory
-// lazyRunDir/actorUID fresh (0700). It refuses to reuse the path if its leaf
-// is a symlink (fail closed, S7) rather than silently removing and
-// recreating it, and clears out a stale, non-symlink leftover from a
-// previous activation that never got cleaned up (e.g. a worker restart
-// mid-restore). RestoreWorkload already holds actorUID's lock by the time
-// this runs, so nothing else can be using an old entry for the same actor
-// concurrently.
-func ensureLazyRestoreDir(lazyRunDir, actorUID string) (string, error) {
+// ensureLazyRestoreDir creates a pod-private, execution-unique directory under
+// lazyRunDir/actorUID (0700). Keying by executionUID (or a unique temp subdir
+// when executionUID is empty) prevents a delayed cleanup goroutine from an
+// earlier activation of the same actor from deleting a replacement
+// activation's sidecar directory or stats. Symlinks at lazyRunDir, actorDir,
+// or the execution directory are refused (S7).
+func ensureLazyRestoreDir(lazyRunDir, actorUID, executionUID string) (string, error) {
 	if err := os.MkdirAll(lazyRunDir, 0o700); err != nil {
 		return "", fmt.Errorf("while creating %q: %w", lazyRunDir, err)
 	}
@@ -212,25 +210,45 @@ func ensureLazyRestoreDir(lazyRunDir, actorUID string) (string, error) {
 		return "", fmt.Errorf("refusing to use %q: it is a symlink", lazyRunDir)
 	}
 
-	dir := filepath.Join(lazyRunDir, actorUID)
-	fi, err := os.Lstat(dir)
+	actorDir := filepath.Join(lazyRunDir, actorUID)
+	fi, err := os.Lstat(actorDir)
+	switch {
+	case err == nil && fi.Mode()&os.ModeSymlink != 0:
+		return "", fmt.Errorf("refusing to reuse %q: it is a symlink", actorDir)
+	case err == nil && !fi.IsDir():
+		return "", fmt.Errorf("refusing to reuse %q: it is not a directory", actorDir)
+	case errors.Is(err, fs.ErrNotExist):
+		if err := os.Mkdir(actorDir, 0o700); err != nil {
+			return "", fmt.Errorf("while creating %q: %w", actorDir, err)
+		}
+	case err != nil:
+		return "", fmt.Errorf("while checking %q: %w", actorDir, err)
+	}
+
+	if executionUID == "" {
+		dir, err := os.MkdirTemp(actorDir, "exec-*")
+		if err != nil {
+			return "", fmt.Errorf("while creating execution dir under %q: %w", actorDir, err)
+		}
+		return dir, nil
+	}
+	if executionUID != filepath.Base(executionUID) || executionUID == "." || executionUID == ".." {
+		return "", fmt.Errorf("invalid execution UID %q", executionUID)
+	}
+	dir := filepath.Join(actorDir, executionUID)
+	fi, err = os.Lstat(dir)
 	switch {
 	case err == nil && fi.Mode()&os.ModeSymlink != 0:
 		return "", fmt.Errorf("refusing to reuse %q: it is a symlink", dir)
 	case err == nil && !fi.IsDir():
 		return "", fmt.Errorf("refusing to reuse %q: it is not a directory", dir)
 	case err == nil:
-		// Stale from a previous activation that never cleaned up. RemoveAll
-		// Lstats every entry it removes, so it does not follow a symlink
-		// anywhere beneath dir either - defense in depth on top of the
-		// explicit check above, which only covers dir's own leaf.
 		if err := os.RemoveAll(dir); err != nil {
 			return "", fmt.Errorf("while removing stale %q: %w", dir, err)
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return "", fmt.Errorf("while checking %q: %w", dir, err)
 	}
-
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return "", fmt.Errorf("while creating %q: %w", dir, err)
 	}
@@ -281,14 +299,18 @@ func writeLazyRestoreMarker(path string) error {
 	if err != nil {
 		return fmt.Errorf("while creating %q: %w", path, err)
 	}
-	defer func() { _ = unix.Close(fd) }()
 	// Content is never read for runsc's "should I fork a gofer" check -
 	// only presence matters - but a different, GCS-native use of this same
 	// marker file (getGCSURIFromImagePath) does best-effort parse it as
 	// {"bucket":...}; write a valid empty JSON object rather than zero
 	// bytes so that parse simply finds no bucket field, instead of logging
 	// a decode warning for no reason.
-	if err := writeAll(fd, []byte("{}\n")); err != nil {
+	writeErr := writeAll(fd, []byte("{}\n"))
+	closeErr := unix.Close(fd)
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		// Roll back the marker we just created so a failed write cannot leave
+		// an orphan gcs_opts.json behind.
+		_ = os.Remove(path)
 		return fmt.Errorf("while writing %q: %w", path, err)
 	}
 	return nil
@@ -348,7 +370,7 @@ func buildLazyRestoreEnv(sidecarsDir, restoreDir, statsPath string, lazy *atewor
 // failure. A caller for whom a later step fails (after this returns
 // successfully) must still call removeMarker and cleanup - see
 // RestoreWorkload.
-func prepareLazyRestore(lazyRunDir, goferPath, actorUID, runscPath, restoreDir string, lazy *ateworkerpb.LazyRestore) (*lazyRestoreSetup, error) {
+func prepareLazyRestore(lazyRunDir, goferPath, actorUID, executionUID, runscPath, restoreDir string, lazy *ateworkerpb.LazyRestore) (*lazyRestoreSetup, error) {
 	if err := verifyCheckpointGoferBinary(goferPath); err != nil {
 		return nil, err
 	}
@@ -362,7 +384,7 @@ func prepareLazyRestore(lazyRunDir, goferPath, actorUID, runscPath, restoreDir s
 		return nil, err
 	}
 
-	dir, err := ensureLazyRestoreDir(lazyRunDir, actorUID)
+	dir, err := ensureLazyRestoreDir(lazyRunDir, actorUID, executionUID)
 	if err != nil {
 		return nil, err
 	}
@@ -374,30 +396,27 @@ func prepareLazyRestore(lazyRunDir, goferPath, actorUID, runscPath, restoreDir s
 
 	sidecarsDir, err := buildSidecarsDir(dir, realBinDir, absGoferPath)
 	if err != nil {
-		_ = os.RemoveAll(dir)
+		_ = setup.cleanup()
 		return nil, err
 	}
 
 	if err := writeLazyRestoreMarker(setup.markerPath); err != nil {
-		_ = os.RemoveAll(dir)
+		_ = setup.cleanup()
 		return nil, err
 	}
 
 	env, err := buildLazyRestoreEnv(sidecarsDir, restoreDir, setup.statsPath, lazy)
 	if err != nil {
 		_ = setup.removeMarker()
-		_ = os.RemoveAll(dir)
+		_ = setup.cleanup()
 		return nil, err
 	}
 	setup.restoreEnv = env
 	return setup, nil
 }
 
-// removeMarker removes restoreDir's gcs_opts.json, as soon as the "runsc
-// restore" command(s) for this request have returned (spec section 5:
-// "Remove gcs_opts.json before anything else reuses the dir"). Idempotent: a
-// second call, such as one from a deferred failure cleanup after an earlier
-// explicit call already removed it, is not an error.
+// removeMarker removes restoreDir's gcs_opts.json, as soon as the sandbox's
+// `runsc restore` has returned. Idempotent.
 func (l *lazyRestoreSetup) removeMarker() error {
 	if err := os.Remove(l.markerPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -405,10 +424,15 @@ func (l *lazyRestoreSetup) removeMarker() error {
 	return nil
 }
 
-// cleanup removes the whole per-actor lazy-restore directory (sidecars/ and,
-// if present, stats.json). Idempotent.
+// cleanup removes this activation's execution-unique lazy-restore directory
+// (sidecars/ and stats.json), then best-effort rmdirs the actor parent only if
+// empty so a concurrent sibling activation is never disturbed. Idempotent.
 func (l *lazyRestoreSetup) cleanup() error {
-	return os.RemoveAll(l.dir)
+	if err := os.RemoveAll(l.dir); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Dir(l.dir))
+	return nil
 }
 
 // readStats reads back the gofer's stats_path, written by its Destroy once

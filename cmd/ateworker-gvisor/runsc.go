@@ -48,12 +48,6 @@ type runsc struct {
 	flags *flagStore
 	// enableCoreTags enables Linux core scheduling tags (--enable-core-tags).
 	enableCoreTags bool
-	// restoreEnv, if set, is extra environment passed only to the "runsc
-	// restore" command (restoreCommand) - never to create, start,
-	// checkpoint, fscheckpoint, delete, kill, wait, or state. Set by
-	// RestoreWorkload only for a lazy restore (lazyRestoreSetup.restoreEnv);
-	// nil for every other restore, which is unchanged default behavior.
-	restoreEnv []string
 }
 
 // buildArgs constructs the runsc argument vector for command, appending
@@ -81,11 +75,13 @@ func (r *runsc) buildArgs(command, containerName string, extraArgs ...string) []
 	return args
 }
 
-// command returns a command object that executes runsc with args.
+// command returns a command object that executes runsc with args, stripping
+// GOMAXPROCS and lazy-restore env keys so no subcommand or child gofer can
+// inherit a capability from the parent environment.
 func (r *runsc) command(ctx context.Context, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, r.path, args...)
 	env := slices.DeleteFunc(os.Environ(), func(e string) bool {
-		return strings.HasPrefix(e, "GOMAXPROCS=")
+		return strings.HasPrefix(e, "GOMAXPROCS=") || isLazyRestoreEnvKey(e)
 	})
 	cmd.Env = append(env, "GOMAXPROCS=2")
 	return cmd
@@ -247,15 +243,17 @@ func (r *runsc) restoreArgs(containerName, checkpointPath string) []string {
 }
 
 // We take a checkpoint only of the sandbox, but we need to call restore on each
-// container, using the same checkpoint.
-func (r *runsc) cmdRestore(ctx context.Context, out io.Writer, containerName, checkpointPath string) error {
+// container, using the same checkpoint. extraEnv is passed only for the
+// sandbox's own lazy restore so app-container filesystem gofers never inherit
+// ATE_LAZY_RESTORE.
+func (r *runsc) cmdRestore(ctx context.Context, out io.Writer, containerName, checkpointPath string, extraEnv ...string) error {
 	slog.InfoContext(ctx, "About to run runsc restore", slog.String("container", containerName))
 
 	if err := r.writeSpec(containerName); err != nil {
 		return fmt.Errorf("while writing the OCI spec for %q: %w", containerName, err)
 	}
 
-	cmd := r.restoreCommand(ctx, containerName, checkpointPath)
+	cmd := r.restoreCommand(ctx, containerName, checkpointPath, extraEnv)
 	cmd.Stdout = out
 	cmd.Stderr = out
 	if err := cmd.Run(); err != nil {
@@ -264,17 +262,12 @@ func (r *runsc) cmdRestore(ctx context.Context, out io.Writer, containerName, ch
 	return nil
 }
 
-// restoreCommand is command, for the restore command's args, with
-// restoreEnv appended if set - the only place r.restoreEnv is ever
-// consulted, so it is the only runsc invocation a lazy restore's
-// environment ever reaches. Any pre-existing entries for the same two keys
-// are dropped first (as command already does for GOMAXPROCS), so there is
-// never an ambiguous duplicate in cmd.Env even if this process's own
-// environment somehow carried one.
-func (r *runsc) restoreCommand(ctx context.Context, containerName, checkpointPath string) *exec.Cmd {
+// restoreCommand builds the `runsc restore` command, appending extraEnv only
+// when provided for that single call.
+func (r *runsc) restoreCommand(ctx context.Context, containerName, checkpointPath string, extraEnv []string) *exec.Cmd {
 	cmd := r.command(ctx, r.restoreArgs(containerName, checkpointPath))
-	if len(r.restoreEnv) > 0 {
-		cmd.Env = append(slices.DeleteFunc(cmd.Env, isLazyRestoreEnvKey), r.restoreEnv...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(cmd.Env, extraEnv...)
 	}
 	return cmd
 }

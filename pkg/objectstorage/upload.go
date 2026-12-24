@@ -196,6 +196,14 @@ func (u *Uploader) Send(ctx context.Context, url string, content io.Reader) erro
 			memory = streamBufferMemory(u.client, size)
 			content = boundedReader{Reader: content, max: size}
 		}
+	} else if sized, ok := content.(interface{ Len() int }); ok {
+		// In-memory readers (such as *bytes.Reader for a .zidx sidecar) also
+		// know their exact byte length, avoiding a 64 MiB GCS lookahead
+		// reservation for a KiB-scale upload.
+		if size := int64(sized.Len()); size >= 0 {
+			memory = streamBufferMemory(u.client, size)
+			content = boundedReader{Reader: content, max: size}
+		}
 	}
 	if err := u.budget.reserved.Acquire(ctx, memory); err != nil {
 		return err

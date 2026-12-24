@@ -194,14 +194,18 @@ func (rs *ReadServer) handleGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	defer release()
+	succeeded := false
+	defer func() { release(succeeded) }()
 
-	buf, fetchErr := rs.fetchRange(r.Context(), sess, name, off, n)
+	fetchCtx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+	defer cancel()
+	buf, fetchErr := rs.fetchRange(fetchCtx, sess, name, off, n)
 	if fetchErr != nil {
 		logReadFailure(r.Context(), sess, name, fetchErr)
 		writeBackendError(w, fetchErr)
 		return
 	}
+	succeeded = true
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/*", off, off+n-1))

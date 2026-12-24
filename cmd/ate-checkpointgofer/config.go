@@ -20,8 +20,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
+
+	"go.ate.dev/substrate/pkg/lazysnapshot"
 )
 
 // configEnvVar is the only place ate-checkpointgofer's configuration comes
@@ -54,6 +57,9 @@ type lazyFile struct {
 	// ateworker->env. ParseIndex verifies the index bytes against this
 	// digest; it is never read from the (untrusted) shared disk (S3).
 	IndexSHA256 string `json:"index_sha256"`
+	// IndexSize, when positive, is the known byte length of Index so the gofer
+	// can fetch it in one request instead of probing the 56-byte header first.
+	IndexSize int64 `json:"index_size,omitempty"`
 }
 
 // config is the decoded contents of the ATE_LAZY_RESTORE environment
@@ -86,11 +92,12 @@ type config struct {
 	Passthrough bool `json:"passthrough,omitempty"`
 }
 
-// passthrough reports whether c configures ate-checkpointgofer to serve
-// every checkpoint file from restore_dir, as opposed to fetching some of
-// them (today, only ever pages.img) remotely through the seam in remote.go.
+// passthrough reports whether c explicitly configures test-only passthrough
+// mode (serving every checkpoint file from restore_dir). An omitted files map
+// without Passthrough:true is rejected by validate() rather than silently
+// falling back to local reads (S7).
 func (c *config) passthrough() bool {
-	return c.Passthrough || len(c.Files) == 0
+	return c.Passthrough
 }
 
 // parseConfig decodes and validates raw (the ATE_LAZY_RESTORE value). It
@@ -110,7 +117,8 @@ func parseConfig(raw string) (*config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("decoding %s: %w", configEnvVar, err)
 	}
-	if dec.More() {
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return nil, fmt.Errorf("%s has trailing data after its JSON object", configEnvVar)
 	}
 
@@ -143,10 +151,15 @@ func (c *config) validate() error {
 		}
 	}
 
-	// In passthrough mode, nothing else is required: no remote file needs a
-	// session, capability, or object names. Files entries (if any - a config
-	// that sets passthrough alongside files is more likely a mistake than
-	// deliberate) are still validated below.
+	if c.Passthrough {
+		if len(c.Files) > 0 {
+			return errors.New("passthrough cannot be combined with remote files")
+		}
+		return nil
+	}
+	if len(c.Files) == 0 {
+		return errors.New("files is required when passthrough is false")
+	}
 	for name, lf := range c.Files {
 		if err := checkStringField("files key", name, true); err != nil {
 			return err
@@ -160,25 +173,26 @@ func (c *config) validate() error {
 		if err := checkSHA256Hex(fmt.Sprintf("files[%q].index_sha256", name), lf.IndexSHA256); err != nil {
 			return err
 		}
+		if lf.IndexSize < 0 || lf.IndexSize > lazysnapshot.MaxIndexBytes {
+			return fmt.Errorf("files[%q].index_size %d out of range", name, lf.IndexSize)
+		}
 	}
-	if !c.passthrough() {
-		if err := checkStringField("socket", c.Socket, true); err != nil {
-			return err
-		}
-		if err := checkSHA256Hex("cert_sha256", c.CertSHA256); err != nil {
-			return err
-		}
-		if err := checkStringField("session", c.Session, true); err != nil {
-			return err
-		}
-		if err := checkStringField("capability", c.Capability, true); err != nil {
-			return err
-		}
-		if _, err := decodeCapability(c.Capability); err != nil {
-			// Deliberately do not include the value: capability is
-			// sensitive even when malformed (S1, S8).
-			return fmt.Errorf("capability is not valid base64url: %w", err)
-		}
+	if err := checkStringField("socket", c.Socket, true); err != nil {
+		return err
+	}
+	if err := checkSHA256Hex("cert_sha256", c.CertSHA256); err != nil {
+		return err
+	}
+	if err := checkStringField("session", c.Session, true); err != nil {
+		return err
+	}
+	if err := checkStringField("capability", c.Capability, true); err != nil {
+		return err
+	}
+	if _, err := decodeCapability(c.Capability); err != nil {
+		// Deliberately do not include the value: capability is
+		// sensitive even when malformed (S1, S8).
+		return fmt.Errorf("capability is not valid base64url: %w", err)
 	}
 	return nil
 }

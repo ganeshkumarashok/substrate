@@ -418,6 +418,20 @@ groups:
               stability: development
               value: total
               brief: The full operation. Use this value as the denominator. Do not add the phases together.
+      - id: ate.snapshot.restore_mode
+        stability: development
+        brief: Whether a restore read pages.img lazily or downloaded it in full.
+        type:
+          members:
+            - id: full
+              stability: development
+              value: full
+              brief: pages.img was downloaded in full before starting the sandbox.
+            - id: lazy
+              stability: development
+              value: lazy
+              brief: pages.img was served on demand through the checkpoint gofer.
+
       - id: ate.snapshot.upload_overdue_band
         stability: development
         brief: >
@@ -1347,6 +1361,9 @@ groups:
       - ref: ate.sandbox.class
         requirement_level:
           conditionally_required: The class is known.
+      - ref: ate.snapshot.restore_mode
+        requirement_level:
+          conditionally_required: --lazy-restore is enabled and restore mode was selected.
 
   - id: metric.ate.actor.checkpoint.duration
     type: metric

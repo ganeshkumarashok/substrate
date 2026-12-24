@@ -23,7 +23,7 @@ const validIndexSHA256 = "a3f5c1d2e4b6a8c0f1e3d5b7a9c1e3f5a7c9e1f3b5d7a9c1e3f5a7
 const validCertSHA256 = "00112233445566778899aabbccddeeff" + "00112233445566778899aabbccddeeff"
 
 func validPassthroughJSON() string {
-	return `{"v":1,"restore_dir":"/run/ate-lazy/u/restore"}`
+	return `{"v":1,"restore_dir":"/run/ate-lazy/u/restore","passthrough":true}`
 }
 
 func validRemoteJSON() string {
@@ -38,16 +38,17 @@ func capB64() string {
 	return "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 }
 
-func TestParseConfigPassthroughByEmptyFiles(t *testing.T) {
-	cfg, err := parseConfig(validPassthroughJSON())
-	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
+func TestParseConfigRejectsEmptyFilesWithoutExplicitPassthrough(t *testing.T) {
+	raw := `{"v":1,"restore_dir":"/run/ate-lazy/u/restore"}`
+	if _, err := parseConfig(raw); err == nil {
+		t.Fatal("parseConfig succeeded with empty files and passthrough=false, want fail-closed error (S7)")
 	}
-	if !cfg.passthrough() {
-		t.Errorf("passthrough() = false, want true (no files configured)")
-	}
-	if cfg.RestoreDir != "/run/ate-lazy/u/restore" {
-		t.Errorf("RestoreDir = %q", cfg.RestoreDir)
+}
+
+func TestParseConfigRejectsPassthroughCombinedWithFiles(t *testing.T) {
+	raw := `{"v":1,"restore_dir":"/tmp/x","passthrough":true,"files":{"pages.img":{"data":"pages.img.zstd","index":"pages.img.zidx","index_sha256":"` + validIndexSHA256 + `"}}}`
+	if _, err := parseConfig(raw); err == nil {
+		t.Fatal("parseConfig succeeded with passthrough=true and remote files, want error")
 	}
 }
 
